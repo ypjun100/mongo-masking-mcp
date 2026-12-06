@@ -1,4 +1,5 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn, type ChildProcess } from "node:child_process";
+import { Duplex } from "node:stream";
 import { existsSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
@@ -11,8 +12,76 @@ const exec = promisify(execFile);
 /** ProxyJump and Include, which this server relies on, arrived in OpenSSH 7.3. */
 const MINIMUM = { major: 7, minor: 3 };
 
+/** How long a shared session stays up after its last forward closes. */
+const CONTROL_PERSIST_SECONDS = 60;
+
 export class OpenSshError extends Error {
   override name = "OpenSshError";
+}
+
+export type SshFailureKind = "host-key" | "auth" | "forward" | "config" | "unreachable" | "unknown";
+
+export interface SshFailure {
+  kind: SshFailureKind;
+  /** Fixed wording safe to show the agent: no hosts, paths or key names. */
+  message: string;
+}
+
+const FAILURES: Array<{ kind: SshFailureKind; pattern: RegExp; message: string }> = [
+  {
+    kind: "host-key",
+    pattern: /Host key verification failed|REMOTE HOST IDENTIFICATION HAS CHANGED|REVOKED HOST KEY|host key is known for .* strict checking/i,
+    message: "SSH host key verification failed.",
+  },
+  {
+    kind: "auth",
+    pattern: /Permission denied \(|Too many authentication failures|No more authentication methods/i,
+    message: "SSH authentication failed.",
+  },
+  {
+    kind: "forward",
+    pattern: /open failed|stdio forwarding failed|administratively prohibited/i,
+    message: "The SSH jump host could not reach the MongoDB server.",
+  },
+  {
+    kind: "config",
+    pattern: /Bad configuration option|Unsupported option|bad configuration options|line \d+: /i,
+    message: "The ssh configuration contains a setting this server cannot use.",
+  },
+  {
+    kind: "unreachable",
+    pattern: /Could not resolve hostname|connect to host|Connection refused|timed out|No route to host|Network is unreachable|Connection closed by|Connection reset|kex_exchange_identification/i,
+    message: "Could not reach the SSH jump host.",
+  },
+];
+
+/** Maps ssh's stderr to a fixed failure category. */
+export function classifySshFailure(stderr: string): SshFailure {
+  const match = FAILURES.find((failure) => failure.pattern.test(stderr));
+  return match ? { kind: match.kind, message: match.message } : { kind: "unknown", message: "The SSH connection failed." };
+}
+
+/** Hides file system paths (key files, agent and control sockets) in diagnostic text. */
+export function redactPaths(text: string): string {
+  return text.replace(/(^|[\s"'(=])(~?\/[^\s"'`]*[^\s"'`:,.;)])/gm, "$1<path>");
+}
+
+export interface SshExit {
+  code: number | null;
+  signal: NodeJS.Signals | null;
+  failure?: SshFailure;
+}
+
+/** One forwarded connection: bytes written to `stream` reach the destination through the jump host. */
+export interface SshForward {
+  stream: Duplex;
+  done: Promise<SshExit>;
+  close(): void;
+}
+
+export interface OpenSshOptions {
+  /** Receives diagnostic lines (already redacted); defaults to stderr. */
+  log?: (line: string) => void;
 }
 
 /** Returns why the `ssh -V` output names an unusable client, or null when it is OpenSSH 7.3 or newer. */
@@ -56,6 +125,13 @@ export function generateSshConfig(options: GeneratedConfigOptions): string {
     "PermitLocalCommand no",
     "IgnoreUnknown RemoteCommand",
     "RemoteCommand none",
+    // One shared session per destination; idle sessions end on their own.
+    "ControlMaster auto",
+    `ControlPath ${quote(join(options.controlDir, "%C"))}`,
+    `ControlPersist ${CONTROL_PERSIST_SECONDS}`,
+    // Notice a dead jump host so the next connection opens a fresh session.
+    "ServerAliveInterval 15",
+    "ServerAliveCountMax 3",
   ];
   if (options.knownHostsFile) lines.push(`UserKnownHostsFile ${quote(options.knownHostsFile)}`);
   lines.push(`Include ${quote(options.userConfig)}`, `Include ${quote(options.systemConfig ?? "/etc/ssh/ssh_config")}`, "");
@@ -64,14 +140,23 @@ export function generateSshConfig(options: GeneratedConfigOptions): string {
 
 /** The system OpenSSH client, set up with the server's enforced options. */
 export class OpenSsh {
+  readonly #children = new Set<ChildProcess>();
+  readonly #destinations = new Set<string>();
+  readonly #failures = new Map<string, SshFailure>();
+  readonly #log: (line: string) => void;
+  #closing = false;
+
   private constructor(
     readonly sshPath: string,
     readonly controlDir: string,
     readonly configPath: string,
-  ) {}
+    options: OpenSshOptions,
+  ) {
+    this.#log = options.log ?? ((line) => process.stderr.write(`${line}\n`));
+  }
 
   /** Checks the client version and writes the generated config into a private temporary directory. */
-  static async create(settings: SshSettings): Promise<OpenSsh> {
+  static async create(settings: SshSettings, options: OpenSshOptions = {}): Promise<OpenSsh> {
     const sshPath = settings.sshPath ? expandHome(settings.sshPath) : "ssh";
     await assertUsableClient(sshPath);
 
@@ -87,7 +172,58 @@ export class OpenSsh {
       }),
       { mode: 0o600 },
     );
-    return new OpenSsh(sshPath, controlDir, configPath);
+    return new OpenSsh(sshPath, controlDir, configPath, options);
+  }
+
+  /** Opens `host:port` through the ssh destination `alias` (a Host name from the user's ssh config). */
+  forward(alias: string, host: string, port: number): SshForward {
+    const target = host.includes(":") ? `[${host}]:${port}` : `${host}:${port}`;
+    const child = spawn(this.sshPath, ["-F", this.configPath, "-W", target, alias], {
+      env: this.processEnv(),
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    this.#children.add(child);
+    this.#destinations.add(alias);
+
+    let stderr = "";
+    child.stderr.on("data", (chunk: Buffer) => {
+      stderr = `${stderr}${chunk.toString()}`.slice(-8192);
+    });
+    // Data from the far side means this destination works again.
+    child.stdout.once("data", () => this.#failures.delete(alias));
+
+    const done = new Promise<SshExit>((resolve) => {
+      child.once("error", () => {
+        this.#children.delete(child);
+        const failure: SshFailure = { kind: "unknown", message: "The SSH connection failed." };
+        resolve({ code: null, signal: null, failure });
+      });
+      child.once("close", (code, signal) => {
+        this.#children.delete(child);
+        if (code === 0 || signal !== null || this.#closing) return resolve({ code, signal });
+        const failure = classifySshFailure(stderr);
+        this.#failures.set(alias, failure);
+        this.#log(`ssh proxy "${alias}" failed (${failure.kind}): ${redactPaths(stderr.trim())}`);
+        resolve({ code, signal, failure });
+      });
+    });
+
+    const stream = Duplex.from({ readable: child.stdout, writable: child.stdin });
+    // When ssh exits, the stream reports a premature close; `done` already carries why it ended.
+    stream.on("error", () => undefined);
+
+    return {
+      stream,
+      done,
+      close: () => {
+        child.kill("SIGTERM");
+      },
+    };
+  }
+
+  /** The most recent failure for a destination, cleared once a forward through it works. */
+  lastFailure(alias: string): SshFailure | undefined {
+    return this.#failures.get(alias);
   }
 
   /**
@@ -99,7 +235,20 @@ export class OpenSsh {
     return { ...env, PATH: [dirname(this.sshPath), env.PATH].filter(Boolean).join(delimiter) };
   }
 
+  /** Ends running forwards and shared sessions, then removes the generated files. */
   async close(): Promise<void> {
+    this.#closing = true;
+    const exits = [...this.#children].map((child) => new Promise((resolve) => child.once("close", resolve)));
+    for (const child of this.#children) child.kill("SIGTERM");
+    await Promise.all(exits);
+    // A shared session runs detached in the background; ask each one to exit.
+    await Promise.all(
+      [...this.#destinations].map((alias) =>
+        exec(this.sshPath, ["-F", this.configPath, "-O", "exit", alias], { env: this.processEnv(), timeout: 5_000 }).catch(
+          () => undefined,
+        ),
+      ),
+    );
     await rm(this.controlDir, { recursive: true, force: true });
   }
 }
