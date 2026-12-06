@@ -78,11 +78,11 @@ export async function startContainer(options: ContainerOptions): Promise<Contain
 }
 
 /** Polls the container log until `text` shows up; fails early if the container exits. */
-export async function waitForLog(container: Container, text: string, timeoutMs = 120_000): Promise<void> {
+export async function waitForLog(container: Container, text: string, timeoutMs = 120_000, occurrences = 1): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   for (;;) {
     const logs = await container.logs().catch(() => "");
-    if (logs.includes(text)) return;
+    if (logs.split(text).length - 1 >= occurrences) return;
     const state = await docker(["inspect", "-f", "{{.State.Running}}", container.id]).catch(() => "false");
     if (state !== "true") throw new Error(`container exited before "${text}":\n${logs.slice(-2000)}`);
     if (Date.now() > deadline) throw new Error(`timed out waiting for "${text}":\n${logs.slice(-2000)}`);

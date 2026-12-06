@@ -63,11 +63,28 @@ function elementExpr(value: Expr, names: VariableNames): Expr {
       branches: [
         { case: { $in: [typeOf(value), ["null", "undefined"]] }, then: value },
         { case: isType(value, "string"), then: maskStringExpr(value, names) },
+        { case: isType(value, "double"), then: maskStringExpr(doubleText(value), names) },
         { case: { $in: [typeOf(value), NUMBER_TYPES] }, then: maskStringExpr({ $toString: value }, names) },
       ],
       default: FIXED_MASK,
     },
   };
+}
+
+/** 2^53: below it every integral double is exact as a long. */
+const SAFE_INTEGER = 9007199254740992;
+
+/**
+ * Text of a double. Releases before 6.0.28 and 7.0.34 write large whole
+ * doubles in exponent form (4.111111111111111e+15), so whole values that fit
+ * a long are written as integers, as newer releases and mask.ts do. NaN and
+ * infinities fail the range check and keep $toString.
+ */
+function doubleText(value: Expr): Expr {
+  const wholeAndSafe = {
+    $and: [{ $gt: [value, -SAFE_INTEGER] }, { $lt: [value, SAFE_INTEGER] }, { $eq: [{ $trunc: [value] }, value] }],
+  };
+  return { $cond: [wholeAndSafe, { $toString: { $toLong: value } }, { $toString: value }] };
 }
 
 function maskStringExpr(input: Expr, names: VariableNames): Expr {

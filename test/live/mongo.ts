@@ -15,6 +15,8 @@ export interface MongoOptions {
   /** Publish the server on a host loopback port (default true). */
   publish?: boolean;
   mounts?: Record<string, string>;
+  /** Container environment, e.g. MONGO_INITDB_ROOT_USERNAME to turn on authentication. */
+  env?: Record<string, string>;
   mongodArgs?: string[];
 }
 
@@ -36,11 +38,14 @@ export async function startMongo(options: MongoOptions = {}): Promise<MongoConta
     ...(options.alias ? { alias: options.alias } : {}),
     ...(publish ? { publish: [27017] } : {}),
     ...(options.mounts ? { mounts: options.mounts } : {}),
+    ...(options.env ? { env: options.env } : {}),
     args: options.mongodArgs ?? [],
   });
 
   try {
-    await waitForLog(container, "Waiting for connections");
+    // With a root user the image first runs a temporary server to create it, then restarts.
+    await waitForLog(container, options.env?.MONGO_INITDB_ROOT_USERNAME ? "MongoDB init process complete" : "Waiting for connections");
+    if (options.env?.MONGO_INITDB_ROOT_USERNAME) await waitForLog(container, "Waiting for connections", 120_000, 2);
     const uri = publish ? `mongodb://127.0.0.1:${await container.hostPort(27017)}/?directConnection=true` : "";
     return { image, container, uri, stop: () => container.stop() };
   } catch (error) {
