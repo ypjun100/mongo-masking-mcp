@@ -136,6 +136,19 @@ connections:
     expect(() => parseConfig(text, {})).toThrow(/collection/);
   });
 
+  test("accepts an ssh proxy by Host name and refuses one that would read as an ssh option", () => {
+    const withSsh = (host: string) =>
+      `connections:\n  - name: prod\n    uri: mongodb://db:27017\n    databases: { app: }\n    proxy:\n      ssh: { host: "${host}" }\n`;
+    expect(parseConfig(withSsh("bastion-prod"), {}).connections[0]!.proxy).toEqual({ kind: "ssh", host: "bastion-prod" });
+    expect(() => parseConfig(withSsh("-oProxyCommand=evil"), {})).toThrow(/ssh host/);
+    expect(() => parseConfig(withSsh("two words"), {})).toThrow(/ssh host/);
+  });
+
+  test("rejects a proxy that sets both socks5 and ssh", () => {
+    const text = `connections:\n  - name: prod\n    uri: mongodb://db\n    databases: { app: }\n    proxy:\n      ssh: { host: b }\n      socks5: { host: h, port: 1080 }\n`;
+    expect(() => parseConfig(text, {})).toThrow(/exactly one of socks5 or ssh/);
+  });
+
   test("rejects masking paths that are empty or start with $", () => {
     const text = `connections:\n  - name: prod\n    uri: mongodb://a\n    databases:\n      app:\n        collections:\n          users: ["$email"]\n`;
     expect(() => parseConfig(text, {})).toThrow(/path/i);

@@ -85,7 +85,12 @@ const proxySchema = z
         password: z.string().optional(),
       })
       .optional(),
-    ssh: z.strictObject({ host: z.string().min(1) }).optional(),
+    ssh: z
+      .strictObject({
+        // Passed to ssh as the destination argument, so it must not read as an option.
+        host: z.string().regex(/^[^\s-][^\s]*$/, "the ssh host must be a Host name from the ssh config, without spaces or a leading -"),
+      })
+      .optional(),
   })
   .refine((proxy) => (proxy.socks5 ? 1 : 0) + (proxy.ssh ? 1 : 0) === 1, {
     message: "set exactly one of socks5 or ssh",
@@ -102,6 +107,9 @@ const connectionSchema = z.strictObject({
 
 const positiveInt = z.number().int().positive();
 
+// MCP clients start the server from an unpredictable working directory, so relative paths would be ambiguous.
+const localPath = z.string().regex(/^(\/|~\/)/, "use an absolute path or one that starts with ~/");
+
 const configSchema = z.strictObject({
   connections: z.array(connectionSchema).min(1),
   limits: z
@@ -114,9 +122,9 @@ const configSchema = z.strictObject({
     .optional(),
   ssh: z
     .strictObject({
-      sshPath: z.string().min(1).optional(),
-      configFile: z.string().min(1).optional(),
-      knownHostsFile: z.string().min(1).optional(),
+      sshPath: localPath.optional(),
+      configFile: localPath.optional(),
+      knownHostsFile: localPath.optional(),
     })
     .optional(),
 });
