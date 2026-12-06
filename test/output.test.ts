@@ -52,24 +52,50 @@ describe("fitting documents into a response", () => {
     expect(result.truncated).toMatch(/more documents match/i);
   });
 
-  test("stops before the response grows past the byte limit and says so", () => {
+  test("stops converting once the documents alone pass the byte limit", () => {
     const docs = Array.from({ length: 50 }, (_, i) => ({ i, filler: "x".repeat(100) }));
-    const result = fitDocuments(docs, limits, false);
-    expect(Buffer.byteLength(JSON.stringify(result.documents))).toBeLessThanOrEqual(1_000);
-    expect(result.documents.length).toBeGreaterThan(0);
-    expect(result.truncated).toMatch(/1000 bytes|response size limit/);
+    const result = fitDocuments(docs, limits, true);
+    expect(result.documents.length).toBeLessThan(50);
+    expect(result.truncated).toBeUndefined();
+  });
+});
+
+describe("the response size limit", () => {
+  const text = (result: ReturnType<typeof success>) => (result.content[0] as { text: string }).text;
+
+  test("holds for the final text, indentation, notes and multi-byte characters included", () => {
+    const docs = Array.from({ length: 40 }, (_, i) => ({ i, name: "윤준영".repeat(5), filler: "x".repeat(20) }));
+    const result = success({ ...fitDocuments(docs, limits, false), notice: "The masked field \"email\" is compared using masked values." }, limits);
+    expect(Buffer.byteLength(text(result), "utf8")).toBeLessThanOrEqual(1_000);
+    const data = JSON.parse(text(result));
+    expect(data.documents.length).toBeGreaterThan(0);
+    expect(data.documents.length).toBeLessThan(40);
+    expect(data.truncated).toBe(`Returned ${data.documents.length} documents to stay within the response size limit (1000 bytes). Use skip, limit or a projection to see the rest.`);
+    expect(data.notice).toMatch(/masked values/);
   });
 
   test("explains when even one document is too large", () => {
-    const result = fitDocuments([{ filler: "x".repeat(5_000) }], limits, false);
-    expect(result.documents).toEqual([]);
-    expect(result.truncated).toMatch(/projection/);
+    const data = JSON.parse(text(success(fitDocuments([{ filler: "x".repeat(5_000) }], limits, false), limits)));
+    expect(data).toEqual({ documents: [], truncated: "The first document is larger than the response size limit (1000 bytes). Use a projection to return fewer fields." });
+  });
+
+  test("trims the lists of other tools too", () => {
+    const fields = Array.from({ length: 30 }, (_, i) => ({ path: `field${i}`, seenIn: 50, types: { string: 50 } }));
+    const result = success({ collection: "people", sampled: 50, fields }, limits);
+    expect(Buffer.byteLength(text(result), "utf8")).toBeLessThanOrEqual(1_000);
+    expect(JSON.parse(text(result)).truncated).toMatch(/^Returned \d+ fields to stay within the response size limit/);
+  });
+
+  test("fails a result without a list that is still too large", () => {
+    const result = success({ note: "x".repeat(2_000) }, limits);
+    expect(result.isError).toBe(true);
+    expect(JSON.parse(text(result))).toEqual({ error: "The result is larger than the response size limit (1000 bytes)." });
   });
 });
 
 describe("tool results", () => {
   test("success is JSON text", () => {
-    const result = success({ count: 3 });
+    const result = success({ count: 3 }, limits);
     expect(result.isError).toBeFalsy();
     expect(JSON.parse((result.content[0] as { text: string }).text)).toEqual({ count: 3 });
   });

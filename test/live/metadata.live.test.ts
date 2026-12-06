@@ -107,3 +107,28 @@ describe("schema", () => {
     expect(JSON.stringify(data)).not.toMatch(new RegExp(SECRETS.join("|")));
   });
 });
+
+describe("the response size limit", () => {
+  test("holds for every tool's final text, the schema summary included", async () => {
+    // Forty fields make a schema summary well over the limit.
+    await driver.db("app").collection("wide").insertMany(Array.from({ length: 5 }, () => Object.fromEntries(Array.from({ length: 40 }, (_, i) => [`field${i}`, i]))));
+    const small = await connectTools(
+      [{ name: "local", uri: mongo.uri, databases: { app: { collections: { people: ["email", "contact.phone"] }, views: {} } } }],
+      { defaultLimit: 20, maxLimit: 100, maxResponseBytes: 1_000, maxTimeMS: 30_000 },
+    );
+    try {
+      for (const [tool, args] of [
+        ["find", { ...where, collection: "people" }],
+        ["schema", { ...where, collection: "wide" }],
+      ] as const) {
+        const { isError, data } = await small.call(tool, args);
+        expect(isError).toBe(false);
+        // The server renders results this way; the agent receives this text.
+        expect(Buffer.byteLength(JSON.stringify(data, null, 2), "utf8"), tool).toBeLessThanOrEqual(1_000);
+        expect(data.truncated, tool).toMatch(/to stay within the response size limit \(1000 bytes\)/);
+      }
+    } finally {
+      await small.close();
+    }
+  });
+});

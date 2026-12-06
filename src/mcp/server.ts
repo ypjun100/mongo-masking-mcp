@@ -82,7 +82,7 @@ export function createServer({ registry, limits }: ServerDependencies): McpServe
     async (args: A): Promise<CallToolResult> => {
       try {
         const target = await resolveTarget(registry, args.connection, args.database, args.collection);
-        return success(await run(target, args));
+        return success(await run(target, args), limits);
       } catch (error) {
         return failure(error, limits);
       }
@@ -208,7 +208,7 @@ export function createServer({ registry, limits }: ServerDependencies): McpServe
 
   const respond = async (run: () => Promise<object>): Promise<CallToolResult> => {
     try {
-      return success(await run());
+      return success(await run(), limits);
     } catch (error) {
       return failure(error, limits);
     }
