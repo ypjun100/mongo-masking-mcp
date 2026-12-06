@@ -1,7 +1,7 @@
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { Duplex } from "node:stream";
 import { existsSync } from "node:fs";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { delimiter, dirname, isAbsolute, join } from "node:path";
 import { promisify } from "node:util";
@@ -138,11 +138,29 @@ export function generateSshConfig(options: GeneratedConfigOptions): string {
   return lines.join("\n");
 }
 
+/** Failures that retrying cannot fix: they need a change to keys or ssh settings. */
+export const PERMANENT_FAILURES = new Set<SshFailureKind>(["host-key", "auth", "config"]);
+
+const SEVERITY: SshFailureKind[] = ["unknown", "unreachable", "forward", "config", "auth", "host-key"];
+
+/** Of two failures, the one that says more about the cause. */
+export function mostSevere(a: SshFailure | undefined, b: SshFailure): SshFailure {
+  return a && SEVERITY.indexOf(a.kind) >= SEVERITY.indexOf(b.kind) ? a : b;
+}
+
+/**
+ * After a failed attempt, connections to the same destination fail at once
+ * for this long instead of dialing again. The driver retries quickly, and a
+ * burst of failed logins can make sshd (PerSourcePenalties, MaxStartups) block
+ * this machine for a while.
+ */
+const RETRY_COOLDOWN_MS = 2_000;
+
 /** The system OpenSSH client, set up with the server's enforced options. */
 export class OpenSsh {
   readonly #children = new Set<ChildProcess>();
-  readonly #destinations = new Set<string>();
-  readonly #failures = new Map<string, SshFailure>();
+  readonly #failures = new Map<string, { failure: SshFailure; at: number }>();
+  readonly #listeners = new Set<(destination: string, failure: SshFailure) => void>();
   readonly #log: (line: string) => void;
   #closing = false;
 
@@ -177,13 +195,21 @@ export class OpenSsh {
 
   /** Opens `host:port` through the ssh destination `alias` (a Host name from the user's ssh config). */
   forward(alias: string, host: string, port: number): SshForward {
+    const recent = this.#failures.get(alias);
+    if (recent && Date.now() - recent.at < RETRY_COOLDOWN_MS) {
+      this.#notify(alias, recent.failure);
+      const stream = new Duplex({ read() {}, write(_chunk, _encoding, callback) { callback(); } });
+      stream.on("error", () => undefined);
+      stream.destroy();
+      return { stream, done: Promise.resolve({ code: null, signal: null, failure: recent.failure }), close: () => undefined };
+    }
+
     const target = host.includes(":") ? `[${host}]:${port}` : `${host}:${port}`;
     const child = spawn(this.sshPath, ["-F", this.configPath, "-W", target, alias], {
       env: this.processEnv(),
       stdio: ["pipe", "pipe", "pipe"],
     });
     this.#children.add(child);
-    this.#destinations.add(alias);
 
     let stderr = "";
     child.stderr.on("data", (chunk: Buffer) => {
@@ -192,19 +218,22 @@ export class OpenSsh {
     // Data from the far side means this destination works again.
     child.stdout.once("data", () => this.#failures.delete(alias));
 
+    const fail = (code: number | null, failure: SshFailure): SshExit => {
+      this.#failures.set(alias, { failure, at: Date.now() });
+      this.#log(`ssh proxy "${alias}" failed (${failure.kind}): ${redactPaths(stderr.trim())}`);
+      this.#notify(alias, failure);
+      return { code, signal: null, failure };
+    };
+
     const done = new Promise<SshExit>((resolve) => {
       child.once("error", () => {
         this.#children.delete(child);
-        const failure: SshFailure = { kind: "unknown", message: "The SSH connection failed." };
-        resolve({ code: null, signal: null, failure });
+        resolve(fail(null, { kind: "unknown", message: "The SSH connection failed." }));
       });
       child.once("close", (code, signal) => {
         this.#children.delete(child);
         if (code === 0 || signal !== null || this.#closing) return resolve({ code, signal });
-        const failure = classifySshFailure(stderr);
-        this.#failures.set(alias, failure);
-        this.#log(`ssh proxy "${alias}" failed (${failure.kind}): ${redactPaths(stderr.trim())}`);
-        resolve({ code, signal, failure });
+        resolve(fail(code, classifySshFailure(stderr)));
       });
     });
 
@@ -223,7 +252,17 @@ export class OpenSsh {
 
   /** The most recent failure for a destination, cleared once a forward through it works. */
   lastFailure(alias: string): SshFailure | undefined {
-    return this.#failures.get(alias);
+    return this.#failures.get(alias)?.failure;
+  }
+
+  /** Calls `listener` for every failed forward until the returned function is called. */
+  onFailure(listener: (destination: string, failure: SshFailure) => void): () => void {
+    this.#listeners.add(listener);
+    return () => this.#listeners.delete(listener);
+  }
+
+  #notify(destination: string, failure: SshFailure): void {
+    for (const listener of this.#listeners) listener(destination, failure);
   }
 
   /**
@@ -241,12 +280,15 @@ export class OpenSsh {
     const exits = [...this.#children].map((child) => new Promise((resolve) => child.once("close", resolve)));
     for (const child of this.#children) child.kill("SIGTERM");
     await Promise.all(exits);
-    // A shared session runs detached in the background; ask each one to exit.
+    // Shared sessions run detached in the background, including those that
+    // ProxyJump hops opened, so ask every control socket's session to exit.
+    const sockets = (await readdir(this.controlDir).catch(() => [])).filter((name) => name !== "ssh_config");
     await Promise.all(
-      [...this.#destinations].map((alias) =>
-        exec(this.sshPath, ["-F", this.configPath, "-O", "exit", alias], { env: this.processEnv(), timeout: 5_000 }).catch(
-          () => undefined,
-        ),
+      sockets.map((name) =>
+        exec(this.sshPath, ["-F", this.configPath, "-S", join(this.controlDir, name), "-O", "exit", "mmcp"], {
+          env: this.processEnv(),
+          timeout: 5_000,
+        }).catch(() => undefined),
       ),
     );
     await rm(this.controlDir, { recursive: true, force: true });

@@ -133,14 +133,35 @@ describe("forwarding processes", () => {
     expect(lines.join("\n")).toMatch(/bastion.*host-key/);
   });
 
-  test("stops running forwards and shared sessions when closed", async () => {
+  test("fails at once while a recent failure cools down, without dialing again", async () => {
+    const { sshPath, calls } = await fakeSsh('echo "Permission denied (publickey)." >&2; exit 255');
+    const seen: string[] = [];
+    const ssh = await OpenSsh.create({ sshPath }, { log: () => undefined });
+    cleanups.push(() => ssh.close());
+    const stop = ssh.onFailure((destination, failure) => seen.push(`${destination}:${failure.kind}`));
+
+    const first = ssh.forward("bastion", "mongo-1", 27017);
+    first.stream.resume();
+    expect((await first.done).failure?.kind).toBe("auth");
+    const second = ssh.forward("bastion", "mongo-1", 27017);
+    expect((await second.done).failure?.kind).toBe("auth");
+    stop();
+
+    expect(seen).toEqual(["bastion:auth", "bastion:auth"]);
+    const forwards = (await readFile(calls, "utf8")).split("\n").filter((line) => line.startsWith("forward"));
+    expect(forwards).toHaveLength(1);
+  });
+
+  test("stops running forwards and every shared session when closed", async () => {
     const { sshPath, calls } = await fakeSsh("exec sleep 30");
     const ssh = await OpenSsh.create({ sshPath });
     const forward = ssh.forward("bastion", "mongo-1", 27017);
     forward.stream.resume();
+    // Stands in for a control socket that a shared session (or a ProxyJump hop) created.
+    await writeFile(join(ssh.controlDir, "0123abcd"), "");
     await ssh.close();
     const result = await forward.done;
     expect(result.signal ?? result.code).not.toBe(0);
-    expect(await readFile(calls, "utf8")).toContain(`exit -F ${ssh.configPath} -O exit bastion`);
+    expect(await readFile(calls, "utf8")).toContain(`exit -F ${ssh.configPath} -S ${join(ssh.controlDir, "0123abcd")} -O exit mmcp`);
   });
 });

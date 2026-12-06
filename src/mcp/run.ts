@@ -13,7 +13,11 @@ export function configPathFromArgs(args: string[]): string {
 
 export async function run(): Promise<void> {
   const config = loadConfig(configPathFromArgs(process.argv.slice(2)), process.env);
-  const registry = new ConnectionRegistry(config.connections);
+  const registry = new ConnectionRegistry(config.connections, { ssh: config.ssh });
+  if (registry.usesSsh()) {
+    const problem = await registry.prepareSsh();
+    if (problem) process.stderr.write(`mongo-masking-mcp: ssh proxies are unavailable: ${problem}\n`);
+  }
 
   const server = new McpServer({ name: "mongo-masking-mcp", version: "0.1.0" });
 

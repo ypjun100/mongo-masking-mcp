@@ -102,6 +102,26 @@ describe("connection registry", () => {
     expect(fake.closed).toBe(true);
   });
 
+  test("refuses an ssh connection with the reason when OpenSSH is unusable, and retries later", async () => {
+    let attempts = 0;
+    const registry = new ConnectionRegistry(
+      [{ ...connection("behind-bastion"), proxy: { kind: "ssh", host: "bastion" } }, connection("direct")],
+      {
+        createClient: () => fakeClient("7.0.0").client,
+        createOpenSsh: async () => {
+          attempts += 1;
+          throw new Error("SSH proxies need OpenSSH 7.3 or newer, but ssh reports OpenSSH_7.2p2.");
+        },
+      },
+    );
+    expect(registry.usesSsh()).toBe(true);
+    expect(await registry.prepareSsh()).toMatch(/OpenSSH 7\.3/);
+    await expect(registry.client("behind-bastion")).rejects.toThrow(/^Connection "behind-bastion": SSH proxies need OpenSSH 7\.3/);
+    expect(attempts).toBe(2);
+    // Connections without an ssh proxy are unaffected.
+    expect(await registry.client("direct")).toBeDefined();
+  });
+
   test("reports an unreachable server without its address and retries on the next call", async () => {
     const topology = { error: undefined, servers: new Map(), type: "Unknown" };
     const error = new MongoServerSelectionError(`connect ECONNREFUSED ${HOST}:27017`, topology as never);

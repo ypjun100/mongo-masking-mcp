@@ -32,6 +32,8 @@ export interface ContainerOptions {
   alias?: string;
   /** Container ports to publish on a random loopback port of the host. */
   publish?: number[];
+  /** Container port → fixed host loopback port, kept across container restarts. */
+  publishFixed?: Record<number, number>;
   /** Host path → container path bind mounts. */
   mounts?: Record<string, string>;
   env?: Record<string, string>;
@@ -52,6 +54,7 @@ export async function startContainer(options: ContainerOptions): Promise<Contain
   if (options.network) args.push("--network", options.network);
   if (options.alias) args.push("--network-alias", options.alias);
   for (const port of options.publish ?? []) args.push("-p", `127.0.0.1::${port}`);
+  for (const [port, hostPort] of Object.entries(options.publishFixed ?? {})) args.push("-p", `127.0.0.1:${hostPort}:${port}`);
   for (const [host, target] of Object.entries(options.mounts ?? {})) args.push("-v", `${host}:${target}`);
   for (const [key, value] of Object.entries(options.env ?? {})) args.push("-e", `${key}=${value}`);
   if (options.entrypoint) args.push("--entrypoint", options.entrypoint);
