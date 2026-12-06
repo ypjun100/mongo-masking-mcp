@@ -153,4 +153,9 @@ connections:
     const text = `connections:\n  - name: prod\n    uri: mongodb://a\n    databases:\n      app:\n        collections:\n          users: ["$email"]\n`;
     expect(() => parseConfig(text, {})).toThrow(/path/i);
   });
+
+  test.each(["__proto__", "contact.__proto__"])("rejects the masking path %s", (path) => {
+    const text = `connections:\n  - name: prod\n    uri: mongodb://a\n    databases:\n      app:\n        collections:\n          users: ["${path}"]\n`;
+    expect(() => parseConfig(text, {})).toThrow(/"__proto__" as a field name/);
+  });
 });

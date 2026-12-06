@@ -79,13 +79,19 @@ function rewriteField(value: unknown, node: RuleNode): unknown {
   return rewriteInside(value, node, 0);
 }
 
-/** Follows a path that continues below this value. `nested` counts arrays entered at this step. */
+/**
+ * Follows a path that continues below this value. `nested` counts arrays
+ * entered at this step. As in MongoDB paths, a step such as "0" names both
+ * the element at that position of an array and a field of that name.
+ */
 function rewriteInside(value: unknown, node: RuleNode, nested: number): unknown {
   if (isDocument(value)) return rewriteDocument(value, node.children);
   if (Array.isArray(value)) {
-    return value.map((element) => {
-      if (Array.isArray(element)) return nested + 1 < MAX_NESTED_ARRAYS ? rewriteInside(element, node, nested + 1) : FIXED_MASK;
-      return isDocument(element) ? rewriteDocument(element, node.children) : element;
+    return value.map((element, index) => {
+      const position = node.children.get(String(index));
+      const placed = position ? rewriteField(element, position) : element;
+      if (Array.isArray(placed)) return nested + 1 < MAX_NESTED_ARRAYS ? rewriteInside(placed, node, nested + 1) : FIXED_MASK;
+      return isDocument(placed) ? rewriteDocument(placed, node.children) : placed;
     });
   }
   return value;

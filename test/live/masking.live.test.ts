@@ -121,6 +121,31 @@ describe("database masking stage", () => {
   });
 });
 
+describe("numeric steps in masking paths", () => {
+  const positional = ruleTree(["phones.0", "orders.1.card", "grid.0.1", "deep.0.0.0"]);
+  const docs: Document[] = [
+    { _id: 1, phones: ["010-1111-2222", "010-3333-4444", { 0: "010-5555-6666" }] },
+    { _id: 2, phones: { 0: "010-7777-8888", 1: "kept" } },
+    { _id: 3, orders: [{ card: "1111222233334444" }, { card: "5555666677778888", total: 3 }, { card: "9999000011112222" }] },
+    { _id: 4, grid: [["a1", "grid-secret"], ["b1", "b2"]], deep: [[["deep-secret", "x"]]] },
+    { _id: 5, phones: [], orders: "not an array", grid: [[]] },
+  ];
+
+  test("mask the element at that position and a field of that name, in the database as before returning", async () => {
+    const collection = client.db("app").collection("positions");
+    await collection.insertMany(docs);
+    const fromDb = await collection.aggregate([maskingStage(positional)!, { $sort: { _id: 1 } }]).toArray();
+    expect(normalize(fromDb)).toEqual(normalize(docs.map((doc) => remaskDocument(doc, positional))));
+
+    const text = JSON.stringify(fromDb);
+    for (const secret of ["010-1111-2222", "010-5555-6666", "010-7777-8888", "5555666677778888", "grid-secret", "deep-secret"]) {
+      expect(text).not.toContain(secret);
+    }
+    // Other positions stay as they are.
+    for (const kept of ["010-3333-4444", "1111222233334444", "9999000011112222", "b2"]) expect(text).toContain(kept);
+  });
+});
+
 describe("documents with duplicate field names", () => {
   test("cannot leak an original value through whole-document copies", async () => {
     // Drivers refuse to build such documents; mongoimport writes them as given.

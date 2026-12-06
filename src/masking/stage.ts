@@ -138,22 +138,49 @@ function insideExpr(value: Expr, node: RuleNode, nested: number, names: Variable
   };
 }
 
+/**
+ * Rewrites each element of an array. As in MongoDB paths (and mask.ts), a
+ * step such as "0" names both the element at that position and a field of
+ * that name, so a positional rule applies to its element first and the
+ * element is then followed like any other.
+ */
 function arrayExpr(value: Expr, node: RuleNode, nested: number, names: VariableNames): Expr {
   const element = names.fresh();
-  const deeper = nested + 1 < MAX_NESTED_ARRAYS ? arrayExpr(ref(element), node, nested + 1, names) : FIXED_MASK;
-  return {
-    $map: {
-      input: value,
-      as: element,
+  const each = (item: Expr) => {
+    const deeper = nested + 1 < MAX_NESTED_ARRAYS ? arrayExpr(item, node, nested + 1, names) : FIXED_MASK;
+    return {
+      $switch: {
+        branches: [
+          { case: isType(item, "array"), then: deeper },
+          { case: isType(item, "object"), then: documentExpr(item, node, names) },
+        ],
+        default: item,
+      },
+    };
+  };
+
+  // Array positions are written in plain decimal, as mask.ts compares them ("01" is only a field name).
+  const positions = [...node.children].filter(([name]) => /^(0|[1-9]\d*)$/.test(name) && Number.isSafeInteger(Number(name)));
+  if (positions.length === 0) return { $map: { input: value, as: element, in: each(ref(element)) } };
+
+  const index = names.fresh();
+  const placed = names.fresh();
+  const atPosition = {
+    $let: {
+      vars: { [element]: { $arrayElemAt: [value, ref(index)] } },
       in: {
         $switch: {
-          branches: [
-            { case: isType(ref(element), "array"), then: deeper },
-            { case: isType(ref(element), "object"), then: documentExpr(ref(element), node, names) },
-          ],
+          branches: positions.map(([name, child]) => ({ case: { $eq: [ref(index), Number(name)] }, then: fieldExpr(ref(element), child, names) })),
           default: ref(element),
         },
       },
+    },
+  };
+  return {
+    $map: {
+      input: { $range: [0, { $size: value }] },
+      as: index,
+      in: { $let: { vars: { [placed]: atPosition }, in: each(ref(placed)) } },
     },
   };
 }

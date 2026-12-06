@@ -107,6 +107,29 @@ describe("re-masking a document", () => {
     expect(JSON.stringify(masked)).not.toContain("1234");
   });
 
+  test("a numeric step names an array position and a field of that name, as in MongoDB paths", () => {
+    const rules = ruleTree(["phones.0", "orders.1.card", "grid.0.1"]);
+    expect(
+      remaskDocument(
+        {
+          phones: ["010-1111-2222", "010-3333-4444", { 0: "010-5555-6666" }],
+          orders: [{ card: "1111222233334444" }, { card: "5555666677778888", total: 3 }],
+          grid: [["a1", "secret"], ["b1", "b2"]],
+        },
+        rules,
+      ),
+    ).toEqual({
+      phones: [maskString("010-1111-2222"), "010-3333-4444", { 0: maskString("010-5555-6666") }],
+      orders: [{ card: "1111222233334444" }, { card: maskString("5555666677778888"), total: 3 }],
+      grid: [["a1", maskString("secret")], ["b1", "b2"]],
+    });
+    expect(remaskDocument({ phones: { 0: "010-1111-2222", 1: "kept" } }, rules)).toEqual({ phones: { 0: maskString("010-1111-2222"), 1: "kept" } });
+  });
+
+  test("a step with a leading zero is only a field name", () => {
+    expect(remaskDocument({ phones: ["010-1111-2222", "x"] }, ruleTree(["phones.01"]))).toEqual({ phones: ["010-1111-2222", "x"] });
+  });
+
   test("does not change its input", () => {
     const doc = { email: "hong.gildong@example.com" };
     remaskDocument(doc, ruleTree(["email"]));

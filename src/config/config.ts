@@ -57,10 +57,13 @@ const DEFAULT_LIMITS: Limits = {
 /** Databases that hold server internals; reading them is never allowed, whatever the config says. */
 export const FORBIDDEN_DATABASES = new Set(["admin", "local", "config"]);
 
-const fieldPath = z.string().refine(
-  (path) => path.split(".").every((segment) => segment.length > 0 && !segment.startsWith("$")),
-  { message: "a masking path must be dot-separated field names that do not start with $" },
-);
+const fieldPath = z
+  .string()
+  .refine((path) => path.split(".").every((segment) => segment.length > 0 && !segment.startsWith("$")), {
+    message: "a masking path must be dot-separated field names that do not start with $",
+  })
+  // The masking stage is built from plain objects, where this name sets the prototype instead of a field.
+  .refine((path) => !path.split(".").includes("__proto__"), { message: 'a masking path cannot use "__proto__" as a field name' });
 
 const ruleMap = z.record(z.string().min(1), z.array(fieldPath));
 
