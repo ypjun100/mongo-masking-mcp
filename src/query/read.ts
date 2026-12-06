@@ -1,9 +1,10 @@
-import type { CollationOptions, Document, Hint, MongoClient } from "mongodb";
+import type { CollationOptions, Collection, Document, Hint, MongoClient } from "mongodb";
 import type { Limits } from "../config/config.js";
 import { remaskDocument } from "../masking/mask.js";
+import { isMaskedPath, type RuleTree } from "../masking/rules.js";
 import { maskingStage } from "../masking/stage.js";
 import { effectiveLimit, effectiveMaxTime, fitDocuments } from "../output/format.js";
-import { PolicyError, assertAllowedExpression, assertAllowedFilter } from "../policy/rules.js";
+import { PolicyError, assertAllowedExpression, assertAllowedFilter, isPlainObject } from "../policy/rules.js";
 import type { Target } from "../policy/target.js";
 import { canMoveSortFirst, filterReferences, hasConditions, sortReferences } from "./analysis.js";
 import { preparePipeline, type ResolveTarget } from "./pipeline.js";
@@ -61,6 +62,39 @@ function maskedNotice(fields: string[]): { notice?: string } {
 const optional = <K extends string, V>(key: K, value: V | undefined) => (value === undefined ? {} : ({ [key]: value } as Record<K, V>));
 
 /**
+ * On a masked target a hint may only name an index that never looks at the
+ * original values of masked fields. A scan of an index on them returns
+ * documents in the order of those values, and a partial filter on them leaves
+ * documents out by those values; either would tell the agent something about
+ * them. $natural reads in storage order and is always allowed. The indexes a
+ * view reads belong to the collections behind it, so a masked view accepts
+ * $natural only.
+ */
+async function assertSafeHint(collection: Collection, target: Target, hint: Hint | undefined): Promise<void> {
+  if (hint === undefined || !target.masked) return;
+  if (isPlainObject(hint) && Object.keys(hint).length === 1 && "$natural" in hint) return;
+  const refuse = (): never => {
+    throw new PolicyError("On a collection with masked fields, a hint must be $natural or an index whose keys and partial filter leave the masked fields out.");
+  };
+  if (target.kind === "view") refuse();
+  if (isPlainObject(hint) && touchesMasked(Object.keys(hint), target.rules)) refuse();
+
+  const hinted = (await collection.listIndexes().toArray()).filter((spec) =>
+    typeof hint === "string" ? spec.name === hint : JSON.stringify(Object.entries(spec.key)) === JSON.stringify(Object.entries(hint)),
+  );
+  for (const spec of hinted) {
+    // A text index lists its fields under weights; "$**" covers every field.
+    const fields = "_fts" in spec.key ? Object.keys(spec.weights ?? {}) : Object.keys(spec.key);
+    const filter = spec.partialFilterExpression === undefined ? undefined : filterReferences(spec.partialFilterExpression, target.rules);
+    if (touchesMasked(fields, target.rules) || (filter && (filter.masked.length > 0 || filter.uncertain))) refuse();
+  }
+}
+
+function touchesMasked(fields: string[], rules: RuleTree): boolean {
+  return fields.some((field) => field === "$**" || isMaskedPath(field, rules));
+}
+
+/**
  * The pipeline a find on a masked target runs. The masking stage comes first
  * unless the sort can safely run before it; conditions are left where they
  * are, and MongoDB itself moves those that do not involve masked fields
@@ -90,6 +124,7 @@ export async function find(client: MongoClient, limits: Limits, target: Target, 
   assertAllowedExpression(command.let, target);
   const limit = effectiveLimit(command.limit, limits);
   const collection = client.db(target.database).collection(target.collection);
+  await assertSafeHint(collection, target, command.hint);
   const options = {
     maxTimeMS: effectiveMaxTime(command.maxTimeMS, limits),
     ...optional("collation", command.collation),
@@ -130,6 +165,7 @@ export async function find(client: MongoClient, limits: Limits, target: Target, 
 export async function count(client: MongoClient, limits: Limits, target: Target, command: CountCommand): Promise<object> {
   assertAllowedFilter(command.filter, target);
   const collection = client.db(target.database).collection(target.collection);
+  await assertSafeHint(collection, target, command.hint);
   const options = { maxTimeMS: effectiveMaxTime(command.maxTimeMS, limits), ...optional("collation", command.collation), ...optional("hint", command.hint) };
 
   if (!target.masked) {
@@ -187,9 +223,9 @@ export async function aggregate(
   const prepared = await preparePipeline(command.pipeline, target, resolve);
   const limit = effectiveLimit(command.limit, limits);
   const mask = maskingStage(target.rules);
-  const docs = await client
-    .db(target.database)
-    .collection(target.collection)
+  const collection = client.db(target.database).collection(target.collection);
+  await assertSafeHint(collection, target, command.hint);
+  const docs = await collection
     .aggregate([...(mask ? [mask] : []), ...prepared, { $limit: limit + 1 }], {
       maxTimeMS: effectiveMaxTime(command.maxTimeMS, limits),
       ...optional("collation", command.collation),

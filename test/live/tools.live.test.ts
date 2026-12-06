@@ -140,6 +140,38 @@ describe("count and distinct", () => {
   });
 });
 
+describe("hints on a collection with rules", () => {
+  beforeAll(async () => {
+    const people = driver.db("app").collection("people");
+    await people.createIndex({ email: 1 }, { name: "by_email" });
+    // Holds only the document whose original email matches: a hint to it would count 1, not 30.
+    await people.createIndex({ name: 1 }, { name: "one_email", partialFilterExpression: { email: "user3@example.com" } });
+  });
+
+  const refused = /a hint must be \$natural or an index whose keys and partial filter leave the masked fields out/;
+
+  test.each([
+    ["find", { hint: "by_email" }],
+    ["find", { hint: { email: 1 } }],
+    ["find", { hint: "one_email", filter: { name: { $gte: "" } } }],
+    ["count", { hint: "one_email" }],
+    ["count", { hint: { name: 1 } }],
+    ["aggregate", { hint: "one_email", pipeline: [{ $count: "n" }] }],
+  ])("%s refuses a hint that would read masked fields: %j", async (tool, args) => {
+    const { isError, data } = await tools.call(tool, { ...where, collection: "people", ...args });
+    expect(isError).toBe(true);
+    expect(data.error).toMatch(refused);
+  });
+
+  test("an index on unmasked fields and $natural can still be hinted", async () => {
+    const byStatus = await tools.call("find", { ...where, collection: "people", hint: { status: 1, createdAt: -1 }, limit: 3 });
+    expect(byStatus.isError).toBe(false);
+    expect(byStatus.data.documents).toHaveLength(3);
+    const natural = await tools.call("count", { ...where, collection: "people", hint: { $natural: 1 } });
+    expect(natural.data).toEqual({ count: 30 });
+  });
+});
+
 describe("aggregate", () => {
   test("masks before the agent's stages see the documents", async () => {
     const { data } = await tools.call("aggregate", {

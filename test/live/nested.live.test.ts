@@ -4,6 +4,7 @@ import { ConnectionRegistry } from "../../src/connection/registry.js";
 import { maskingStage } from "../../src/masking/stage.js";
 import { resolveTarget } from "../../src/policy/target.js";
 import { preparePipeline } from "../../src/query/pipeline.js";
+import { aggregate as aggregateTool } from "../../src/query/read.js";
 import { startMongo, type MongoContainer } from "./mongo.js";
 
 let mongo: MongoContainer;
@@ -66,6 +67,13 @@ describe("nested reads on a real server", () => {
     expect((await aggregate("user_summary", []))[0]!.email).toBe("hong****************.com");
     const joined = await aggregate("orders", [{ $match: { _id: 10 } }, { $lookup: { from: "user_summary", as: "s", pipeline: [] } }]);
     expect(joined[0]!.s[0].email).toBe("hong****************.com");
+  });
+
+  test("a registered view with rules accepts only $natural as a hint", async () => {
+    const resolve = (name: string) => resolveTarget(registry, "local", "app", name);
+    const view = await resolve("user_summary");
+    const limits = { defaultLimit: 20, maxLimit: 100, maxResponseBytes: 102_400, maxTimeMS: 30_000 };
+    await expect(aggregateTool(client, limits, view, { pipeline: [], hint: { name: 1 } }, resolve)).rejects.toThrow(/a hint must be \$natural/);
   });
 
   test("joining on a masked path is refused before reaching the server", async () => {
