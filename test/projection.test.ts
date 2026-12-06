@@ -26,10 +26,10 @@ describe("find projections on masked targets", () => {
     expect(stageNames(projectionStages({ tags: { $slice: 2 } }, target()))).toEqual(["$set"]);
   });
 
-  test("a $slice next to an inclusion includes the sliced field", () => {
+  test("a $slice next to an inclusion includes the sliced field and cuts it after the projection", () => {
     const stages = projectionStages({ tags: { $slice: 2 }, name: 1 }, target());
-    expect(stageNames(stages)).toEqual(["$set", "$project"]);
-    expect(stages[1]).toEqual({ $project: { name: 1, tags: 1 } });
+    expect(stageNames(stages)).toEqual(["$project", "$set"]);
+    expect(stages[0]).toEqual({ $project: { tags: 1, name: 1 } });
   });
 
   test("invalid $slice values fail the way MongoDB reports them", () => {
@@ -37,19 +37,24 @@ describe("find projections on masked targets", () => {
     expect(() => projectionStages({ tags: { $slice: [1, 0] } }, target())).toThrow("The query failed with Location28724 (code 28724).");
   });
 
-  test("$elemMatch on its own includes only its field, placed after the others", () => {
+  test("$elemMatch next to an inclusion is computed by the projection, in its own order", () => {
     const stages = projectionStages({ arr: { $elemMatch: { x: 2 } }, name: 1 }, target());
-    expect(stageNames(stages)).toEqual(["$lookup", "$project", "$set", "$unset"]);
-    expect(stages[1]).toEqual({ $project: { name: 1, __mmcp_elemMatch0: 1 } });
+    expect(stageNames(stages)).toEqual(["$lookup", "$project"]);
+    expect(Object.keys((stages[1] as any).$project)).toEqual(["arr", "name"]);
+    expect((stages[1] as any).$project.name).toBe(1);
   });
 
-  test("$elemMatch next to an exclusion keeps its place", () => {
-    expect(stageNames(projectionStages({ arr: { $elemMatch: { x: 2 } }, name: 0 }, target()))).toEqual(["$lookup", "$set", "$unset", "$project"]);
+  test("$elemMatch next to an exclusion replaces its array where it stands", () => {
+    const stages = projectionStages({ arr: { $elemMatch: { x: 2 } }, name: 0 }, target());
+    expect(stageNames(stages)).toEqual(["$lookup", "$set", "$project"]);
+    expect((stages[0] as any).$lookup.as).toBe("arr");
   });
 
-  test("the $elemMatch condition only sees masked values", () => {
-    const [lookup] = projectionStages({ arr: { $elemMatch: { x: 2 } } }, target());
-    expect(Object.keys((lookup as any).$lookup.pipeline[0])).toEqual(["$set"]);
+  test("the $elemMatch condition only sees this document's array after masking", () => {
+    const [lookup] = projectionStages({ arr: { $elemMatch: { x: 2 } } }, target()) as any[];
+    expect(lookup.$lookup.let).toEqual({ mmcpArray: { $getField: { field: { $literal: "arr" }, input: "$$CURRENT" } } });
+    // The document the collection supplies is replaced by those elements before the condition runs.
+    expect(lookup.$lookup.pipeline.slice(0, 2)).toEqual([{ $limit: 1 }, { $project: { _id: 0, element: "$$mmcpArray" } }]);
   });
 
   test("$elemMatch fails like MongoDB's find on a nested field or a non-document condition", () => {
