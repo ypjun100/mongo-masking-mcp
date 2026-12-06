@@ -1,8 +1,4 @@
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
-import { MongoClient } from "mongodb";
-
-const exec = promisify(execFile);
+import { startContainer, waitForLog, type Container } from "./docker.js";
 
 /**
  * Official image used when a live test does not ask for a specific version.
@@ -11,49 +7,44 @@ const exec = promisify(execFile);
  */
 export const DEFAULT_MONGO_IMAGE = "mongo:7.0.34-jammy";
 
+export interface MongoOptions {
+  image?: string;
+  network?: string;
+  /** Hostname other containers (and proxies) use to reach this server. */
+  alias?: string;
+  /** Publish the server on a host loopback port (default true). */
+  publish?: boolean;
+  mounts?: Record<string, string>;
+  mongodArgs?: string[];
+}
+
 export interface MongoContainer {
   image: string;
-  /** Direct connection string to the container through a loopback port. */
+  container: Container;
+  /** Direct connection string through the host loopback port; empty when the server is not published. */
   uri: string;
   stop(): Promise<void>;
 }
 
-/** Starts a pinned MongoDB container on a random loopback port and waits until it answers. */
-export async function startMongo(
-  image: string = process.env.MONGO_IMAGE ?? DEFAULT_MONGO_IMAGE,
-  mongodArgs: string[] = [],
-): Promise<MongoContainer> {
-  const { stdout } = await exec("docker", ["run", "-d", "--rm", "-p", "127.0.0.1::27017", image, ...mongodArgs]);
-  const id = stdout.trim();
-  const stop = async () => {
-    await exec("docker", ["rm", "-f", id]).catch(() => undefined);
-  };
+/** Starts a pinned MongoDB container and waits until it accepts connections. */
+export async function startMongo(options: MongoOptions = {}): Promise<MongoContainer> {
+  const image = options.image ?? process.env.MONGO_IMAGE ?? DEFAULT_MONGO_IMAGE;
+  const publish = options.publish ?? true;
+  const container = await startContainer({
+    image,
+    ...(options.network ? { network: options.network } : {}),
+    ...(options.alias ? { alias: options.alias } : {}),
+    ...(publish ? { publish: [27017] } : {}),
+    ...(options.mounts ? { mounts: options.mounts } : {}),
+    args: options.mongodArgs ?? [],
+  });
 
   try {
-    const { stdout: mapping } = await exec("docker", ["port", id, "27017/tcp"]);
-    const port = mapping.trim().split("\n")[0]?.split(":").pop();
-    if (!port) throw new Error(`docker did not report a port for ${image}`);
-    const uri = `mongodb://127.0.0.1:${port}/?directConnection=true`;
-    await waitUntilReady(uri);
-    return { image, uri, stop };
+    await waitForLog(container, "Waiting for connections");
+    const uri = publish ? `mongodb://127.0.0.1:${await container.hostPort(27017)}/?directConnection=true` : "";
+    return { image, container, uri, stop: () => container.stop() };
   } catch (error) {
-    await stop();
+    await container.stop();
     throw error;
-  }
-}
-
-async function waitUntilReady(uri: string, timeoutMs = 120_000): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  for (;;) {
-    const client = new MongoClient(uri, { serverSelectionTimeoutMS: 1_000 });
-    try {
-      await client.db("admin").command({ ping: 1 });
-      return;
-    } catch (error) {
-      if (Date.now() > deadline) throw error;
-      await new Promise((resolve) => setTimeout(resolve, 500));
-    } finally {
-      await client.close().catch(() => undefined);
-    }
   }
 }

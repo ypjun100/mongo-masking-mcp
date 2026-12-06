@@ -1,7 +1,7 @@
 import { describe, expect, test } from "vitest";
 import type { MongoClient } from "mongodb";
 import { MongoServerSelectionError } from "mongodb";
-import { ConnectionRegistry } from "../src/connection/registry.js";
+import { ConnectionRegistry, clientOptions } from "../src/connection/registry.js";
 import type { ConnectionConfig } from "../src/config/config.js";
 
 const HOST = "db.internal.example.com";
@@ -41,6 +41,27 @@ function fakeClient(version: string, connectError?: Error) {
     },
   };
 }
+
+describe("driver options per connection", () => {
+  test("a direct connection sets no proxy", () => {
+    expect(clientOptions(connection("prod"))).not.toHaveProperty("proxyHost");
+  });
+
+  test("a SOCKS5 connection hands its proxy and credentials to the driver", () => {
+    const options = clientOptions({
+      ...connection("prod"),
+      proxy: { kind: "socks5", host: "127.0.0.1", port: 1080, username: "tester", password: "secret" },
+    });
+    expect(options).toMatchObject({ proxyHost: "127.0.0.1", proxyPort: 1080, proxyUsername: "tester", proxyPassword: "secret" });
+  });
+
+  test("a SOCKS5 proxy without credentials sets none", () => {
+    const options = clientOptions({ ...connection("prod"), proxy: { kind: "socks5", host: "127.0.0.1", port: 1080 } });
+    expect(options).toMatchObject({ proxyHost: "127.0.0.1", proxyPort: 1080 });
+    expect(options).not.toHaveProperty("proxyUsername");
+    expect(options).not.toHaveProperty("proxyPassword");
+  });
+});
 
 describe("connection registry", () => {
   test("lists connections by name and tells them apart", async () => {

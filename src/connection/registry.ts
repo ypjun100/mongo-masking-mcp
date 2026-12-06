@@ -1,4 +1,4 @@
-import { MongoClient, MongoServerError, MongoServerSelectionError } from "mongodb";
+import { MongoClient, MongoServerError, MongoServerSelectionError, type MongoClientOptions } from "mongodb";
 import { ConfigError, FORBIDDEN_DATABASES, type ConnectionConfig, type DatabaseRules } from "../config/config.js";
 import { serverVersionProblem } from "./version.js";
 
@@ -100,7 +100,20 @@ export class ConnectionRegistry {
 }
 
 function defaultClient(connection: ConnectionConfig): MongoClient {
-  return new MongoClient(connection.uri, { appName: "mongo-masking-mcp", serverSelectionTimeoutMS: 10_000 });
+  return new MongoClient(connection.uri, clientOptions(connection));
+}
+
+/** Driver options for a connection. A SOCKS5 proxy carries every connection the driver opens, TLS included. */
+export function clientOptions(connection: ConnectionConfig): MongoClientOptions {
+  const options: MongoClientOptions = { appName: "mongo-masking-mcp", serverSelectionTimeoutMS: 10_000 };
+  const proxy = connection.proxy;
+  if (proxy?.kind === "socks5") {
+    options.proxyHost = proxy.host;
+    options.proxyPort = proxy.port;
+    if (proxy.username !== undefined) options.proxyUsername = proxy.username;
+    if (proxy.password !== undefined) options.proxyPassword = proxy.password;
+  }
+  return options;
 }
 
 /** Parsing happens at startup so a malformed URI is a config error, not a failure on first use. */
