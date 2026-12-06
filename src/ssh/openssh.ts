@@ -61,9 +61,16 @@ export function classifySshFailure(stderr: string): SshFailure {
   return match ? { kind: match.kind, message: match.message } : { kind: "unknown", message: "The SSH connection failed." };
 }
 
-/** Hides file system paths (key files, agent and control sockets) in diagnostic text. */
+/**
+ * Hides file system paths (key files, agent and control sockets) in diagnostic
+ * text. Paths may contain spaces: a quoted path ends at its closing quote, and
+ * an unquoted one where ssh's messages go on after a path (")", ":" before a
+ * space, a digit or the line end, " line <n>") or at the end of the line.
+ */
 export function redactPaths(text: string): string {
-  return text.replace(/(^|[\s"'(=])(~?\/[^\s"'`]*[^\s"'`:,.;)])/gm, "$1<path>");
+  return text
+    .replace(/(["'`])~?\/[^"'`\n]*\1/g, "$1<path>$1")
+    .replace(/(^|[\s(=])~?\/.*?(?=\)|:(?:\s|\d|$)|\s+line\s+\d|$)/gm, "$1<path>");
 }
 
 export interface SshExit {

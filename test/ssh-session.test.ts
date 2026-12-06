@@ -94,6 +94,18 @@ describe("diagnostic redaction", () => {
     expect(redacted).toContain("incorrect passphrase supplied");
     expect(redacted).toContain("<path>");
   });
+
+  test("hides paths that contain spaces", () => {
+    const lines = [
+      ['Load key "/tmp/Example Keys/example": bad permissions', 'Load key "<path>": bad permissions'],
+      ["no such identity: /tmp/Example Keys/example: No such file or directory", "no such identity: <path>: No such file or directory"],
+      ["/Users/me/My Config/config line 3: Bad configuration option: foo", "<path> line 3: Bad configuration option: foo"],
+      ["Offending ED25519 key in /Users/me/Known Hosts/hosts:3", "Offending ED25519 key in <path>:3"],
+      ["Control socket connect(/tmp/mmcp ssh/0123abcd): No such file or directory", "Control socket connect(<path>): No such file or directory"],
+      ["ssh: connect to host db.internal port 22: Connection refused", "ssh: connect to host db.internal port 22: Connection refused"],
+    ];
+    for (const [text, expected] of lines) expect(redactPaths(text!)).toBe(expected);
+  });
 });
 
 describe("forwarding processes", () => {
