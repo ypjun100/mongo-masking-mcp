@@ -14,6 +14,18 @@ export type RuleTree = Map<string, RuleNode>;
  */
 export const MAX_NESTED_ARRAYS = 3;
 
+/**
+ * Whether a field path touches masked data: it shares its top-level field
+ * with a masking rule. That covers the masked path itself, its parents, its
+ * children and array positions under it (for a rule on `contact.phone`:
+ * `contact`, `contact.phone.x`, `contact.0.phone`), which is the unit the
+ * masking stage rewrites.
+ */
+export function isMaskedPath(path: string, rules: RuleTree): boolean {
+  const top = path.startsWith("$") ? path.slice(1).split(".")[0]! : path.split(".")[0]!;
+  return rules.has(top);
+}
+
 /** Builds the path tree for a collection's masking rules, e.g. ["email", "contact.phone"]. */
 export function ruleTree(paths: readonly string[]): RuleTree {
   const root: RuleNode = { leaf: false, children: new Map() };

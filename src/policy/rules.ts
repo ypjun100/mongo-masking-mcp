@@ -78,12 +78,20 @@ export function assertCollectionName(name: string): void {
 
 /** Checks a find, count or distinct filter. */
 export function assertAllowedFilter(filter: unknown, target: TargetPolicy): void {
-  assertNoServerSideJs(filter);
-  assertMeta(filter, target);
+  assertAllowedExpression(filter, target);
   if (target.masked) assertNoSpecialQueryOperators(filter);
 }
 
-/** Checks a pipeline's stages and the operators inside them. */
+/** Stages that read another collection; their foreign-side parts are checked against that collection. */
+export const FOREIGN_STAGES = new Set(["$lookup", "$unionWith", "$graphLookup"]);
+
+/**
+ * Checks a pipeline's stages and the operators inside them against the
+ * collection the pipeline reads. For $lookup, $unionWith and $graphLookup
+ * only the parts evaluated on this collection's documents are checked here;
+ * the parts that run on the other collection are checked against it when the
+ * pipeline is prepared.
+ */
 export function assertAllowedPipeline(pipeline: unknown, target: TargetPolicy): void {
   if (!Array.isArray(pipeline)) throw new PolicyError("The pipeline must be an array of stages.");
   pipeline.forEach((stage, index) => {
@@ -96,13 +104,25 @@ export function assertAllowedPipeline(pipeline: unknown, target: TargetPolicy): 
       if (index !== 0) throw new PolicyError(`${name} must be the first stage of the pipeline.`);
     }
     const spec = (stage as Record<string, unknown>)[name];
+    if (FOREIGN_STAGES.has(name)) {
+      if (!isPlainObject(spec)) return;
+      // Evaluated on this collection's documents.
+      if (name === "$lookup") assertAllowedExpression(spec.let, target);
+      if (name === "$graphLookup") assertAllowedExpression(spec.startWith, target);
+      return;
+    }
+    assertAllowedExpression(spec, target);
     if (name === "$match" && target.masked) assertNoSpecialQueryOperators(spec);
     if (name === "$facet" && isPlainObject(spec)) {
       for (const sub of Object.values(spec)) assertAllowedPipeline(sub, target);
     }
   });
-  assertNoServerSideJs(pipeline);
-  assertMeta(pipeline, target);
+}
+
+/** Checks an expression or query evaluated on the target's documents. */
+export function assertAllowedExpression(value: unknown, target: TargetPolicy): void {
+  assertNoServerSideJs(value);
+  assertMeta(value, target);
 }
 
 /** The name of a stage, which must be an object with exactly one `$` key. */
