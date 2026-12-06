@@ -6,6 +6,7 @@ import type { ConnectionRegistry } from "../connection/registry.js";
 import { failure, success } from "../output/format.js";
 import { PolicyError } from "../policy/rules.js";
 import { resolveTarget, type Target } from "../policy/target.js";
+import { collectionStats, databaseStats, listCollections, listIndexes, schemaSummary } from "../query/metadata.js";
 import { aggregate, count, distinct, find } from "../query/read.js";
 
 export interface ServerDependencies {
@@ -203,6 +204,105 @@ export function createServer({ registry, limits }: ServerDependencies): McpServe
         (name) => resolveTarget(registry, target.connection, target.database, name),
       ),
     ),
+  );
+
+  const respond = async (run: () => Promise<object>): Promise<CallToolResult> => {
+    try {
+      return success(await run());
+    } catch (error) {
+      return failure(error, limits);
+    }
+  };
+  const connectionArg = { connection: z.string().describe("Connection name from list_connections.") };
+
+  server.registerTool(
+    "list_connections",
+    {
+      title: "List connections",
+      description: "Lists the configured connections by name, with the databases each one may read.",
+      annotations: READ_ONLY,
+      inputSchema: z.strictObject({}),
+    },
+    async () =>
+      respond(async () => ({
+        connections: registry.names().map((name) => ({ name, databases: Object.keys(registry.get(name).databases) })),
+      })),
+  );
+
+  server.registerTool(
+    "list_databases",
+    {
+      title: "List databases",
+      description: "Lists the databases a connection may read.",
+      annotations: READ_ONLY,
+      inputSchema: z.strictObject(connectionArg),
+    },
+    async (args) => respond(async () => ({ databases: Object.keys(registry.get(args.connection).databases) })),
+  );
+
+  server.registerTool(
+    "list_collections",
+    {
+      title: "List collections",
+      description: "Lists the collections and registered views of a database, with the fields that come back masked in each.",
+      annotations: READ_ONLY,
+      inputSchema: z.strictObject({ ...connectionArg, database: where.database }),
+    },
+    async (args) =>
+      respond(async () => {
+        const { rules } = registry.database(args.connection, args.database);
+        return listCollections(await registry.client(args.connection), args.database, rules);
+      }),
+  );
+
+  server.registerTool(
+    "list_indexes",
+    {
+      title: "List indexes",
+      description: "Lists the indexes of a collection with their usage counts. Values compared against masked fields in partial index filters come back masked.",
+      annotations: READ_ONLY,
+      inputSchema: z.strictObject(where),
+    },
+    handle(async (target) => listIndexes(await registry.client(target.connection), target)),
+  );
+
+  server.registerTool(
+    "collection_stats",
+    {
+      title: "Collection statistics",
+      description: "Shows the document count and storage sizes of a collection.",
+      annotations: READ_ONLY,
+      inputSchema: z.strictObject(where),
+    },
+    handle(async (target) => collectionStats(await registry.client(target.connection), target, limits)),
+  );
+
+  server.registerTool(
+    "db_stats",
+    {
+      title: "Database statistics",
+      description: "Shows the collection count, document count and storage sizes of a database.",
+      annotations: READ_ONLY,
+      inputSchema: z.strictObject({ ...connectionArg, database: where.database }),
+    },
+    async (args) =>
+      respond(async () => {
+        registry.database(args.connection, args.database);
+        return databaseStats(await registry.client(args.connection), args.database, limits);
+      }),
+  );
+
+  server.registerTool(
+    "schema",
+    {
+      title: "Summarize fields",
+      description:
+        "Summarizes the field paths and value types of a collection or registered view from a random sample. " +
+        "Masked fields are marked; their types are those of the masked values.",
+      annotations: READ_ONLY,
+      inputSchema: z.strictObject({ ...where, sampleSize: z.number().int().min(1).max(1000).optional().describe("Documents to sample (default 50).") }),
+    },
+    handle(async (target, args) => schemaSummary(await registry.client(target.connection), target, args.sampleSize ?? 50, limits)),
   );
 
   return server;
