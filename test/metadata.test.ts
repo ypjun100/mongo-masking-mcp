@@ -21,6 +21,16 @@ describe("partial index filters", () => {
     expect(maskFilterLiterals({ email: { $exists: true, $type: "string" } }, rules)).toEqual({ email: { $exists: true, $type: "string" } });
   });
 
+  test("mask the operands of every other operator on masked fields", () => {
+    const geo = { "contact.phone": { $geoWithin: { $box: [[126.97, 37.56], [126.98, 37.57]] } }, age: { $gt: 18 } };
+    expect(maskFilterLiterals(geo, rules)).toEqual({ "contact.phone": { $geoWithin: "****" }, age: { $gt: 18 } });
+    expect(JSON.stringify(maskFilterLiterals(geo, rules))).not.toMatch(/126\.97|37\.56/);
+  });
+
+  test("mask operators they do not know", () => {
+    expect(maskFilterLiterals({ $expr: { $eq: ["$email", "admin@example.com"] } }, rules)).toEqual({ $expr: "****" });
+  });
+
   test("follow logical operators", () => {
     expect(maskFilterLiterals({ $or: [{ email: "a@b.c" }, { name: "x" }] }, rules)).toEqual({ $or: [{ email: maskString("a@b.c") }, { name: "x" }] });
   });

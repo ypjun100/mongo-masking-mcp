@@ -29,21 +29,24 @@ export async function listCollections(client: MongoClient, database: string, rul
   return { collections };
 }
 
-/** Values of operators that compare against data, which a partial index filter may spell out. */
-const LITERAL_OPERATORS = new Set(["$eq", "$ne", "$gt", "$gte", "$lt", "$lte", "$in", "$nin"]);
+/** Operators whose operand describes a value's shape rather than data. */
+const SHAPE_OPERATORS = new Set(["$exists", "$type"]);
 
 /**
  * Masks the literal values a filter compares masked fields against, as found
- * in partial index filters. Operators that carry no data ($exists, $type)
- * stay as they are.
+ * in partial index filters. Only operands known to carry no data ($exists,
+ * $type) stay as they are; every other operand on a masked field, and any
+ * operator this function does not know, is masked.
  */
 export function maskFilterLiterals(filter: unknown, rules: RuleTree): unknown {
   if (!isPlainObject(filter)) return filter;
   const out: Document = {};
   for (const [key, value] of Object.entries(filter)) {
     if (key === "$and" || key === "$or" || key === "$nor") {
-      out[key] = Array.isArray(value) ? value.map((item) => maskFilterLiterals(item, rules)) : value;
-    } else if (!key.startsWith("$") && isMaskedPath(key, rules)) {
+      out[key] = Array.isArray(value) ? value.map((item) => maskFilterLiterals(item, rules)) : maskValue(value);
+    } else if (key.startsWith("$")) {
+      out[key] = maskValue(value);
+    } else if (isMaskedPath(key, rules)) {
       out[key] = maskCondition(value);
     } else {
       out[key] = value;
@@ -55,7 +58,7 @@ export function maskFilterLiterals(filter: unknown, rules: RuleTree): unknown {
 function maskCondition(condition: unknown): unknown {
   if (!isPlainObject(condition) || !Object.keys(condition).some((key) => key.startsWith("$"))) return maskValue(condition);
   return Object.fromEntries(
-    Object.entries(condition).map(([operator, value]) => [operator, LITERAL_OPERATORS.has(operator) ? maskValue(value) : value]),
+    Object.entries(condition).map(([operator, value]) => [operator, SHAPE_OPERATORS.has(operator) ? value : maskValue(value)]),
   );
 }
 
