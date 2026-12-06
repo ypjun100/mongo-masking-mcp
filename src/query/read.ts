@@ -7,7 +7,7 @@ import { PolicyError, assertAllowedExpression, assertAllowedFilter } from "../po
 import type { Target } from "../policy/target.js";
 import { canMoveSortFirst, filterReferences, hasConditions, sortReferences } from "./analysis.js";
 import { preparePipeline, type ResolveTarget } from "./pipeline.js";
-import { projectionStages } from "./projection.js";
+import { elemMatchFields, projectionStages } from "./projection.js";
 
 export interface FindCommand {
   filter?: Document;
@@ -116,7 +116,14 @@ export async function find(client: MongoClient, limits: Limits, target: Target, 
 
   const moreMatched = docs.length > limit;
   const kept = docs.slice(0, limit).map((doc) => (target.masked ? remaskDocument(doc, target.rules) : doc));
-  const references = target.masked ? [...filterReferences(command.filter, target.rules).masked, ...sortReferences(command.sort, target.rules)] : [];
+  const references = target.masked
+    ? [
+        ...filterReferences(command.filter, target.rules).masked,
+        ...sortReferences(command.sort, target.rules),
+        // An $elemMatch condition compares fields under the projected one.
+        ...sortReferences(Object.fromEntries(elemMatchFields(command.projection).map((field) => [field, 1])), target.rules),
+      ]
+    : [];
   return { ...fitDocuments(kept, limits, moreMatched), ...maskedNotice(references) };
 }
 

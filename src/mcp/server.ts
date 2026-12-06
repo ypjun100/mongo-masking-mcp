@@ -29,10 +29,45 @@ const hint = z.union([z.string(), json]).optional().describe("Index name or key 
 function bson<T>(value: T | undefined, what: string): T | undefined {
   if (value === undefined) return undefined;
   try {
-    return BSON.EJSON.deserialize(value as Document, { relaxed: true }) as T;
+    return convertTypeWrappers(value) as T;
   } catch {
     throw new PolicyError(`The ${what} is not valid Extended JSON.`);
   }
+}
+
+/**
+ * Extended JSON wrappers that stand for one BSON value. The legacy
+ * `{ $regex, $options }` form is left out on purpose: in a query it is the
+ * $regex operator, and turning it into a regular expression value changes
+ * what some queries mean (inside $elemMatch, for one).
+ */
+const TYPE_WRAPPERS = [
+  ["$oid"],
+  ["$date"],
+  ["$numberInt"],
+  ["$numberLong"],
+  ["$numberDouble"],
+  ["$numberDecimal"],
+  ["$binary"],
+  ["$binary", "$type"],
+  ["$uuid"],
+  ["$timestamp"],
+  ["$regularExpression"],
+  ["$minKey"],
+  ["$maxKey"],
+  ["$symbol"],
+  ["$code"],
+  ["$code", "$scope"],
+  ["$dbPointer"],
+  ["$undefined"],
+].map((keys) => keys.join(","));
+
+function convertTypeWrappers(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(convertTypeWrappers);
+  if (typeof value !== "object" || value === null) return value;
+  const keys = Object.keys(value).sort();
+  if (TYPE_WRAPPERS.includes(keys.join(","))) return BSON.EJSON.deserialize(value as Document, { relaxed: true });
+  return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, convertTypeWrappers(item)]));
 }
 
 /** Exposes the read tools over MCP. */

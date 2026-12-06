@@ -9,7 +9,7 @@ let mongo: MongoContainer;
 let driver: MongoClient;
 let tools: ToolClient;
 
-const paths = ["email", "phones", "contact.phone"];
+const paths = ["email", "phones", "contact.phone", "orders.card"];
 const where = { connection: "local", database: "app" };
 
 const people: Document[] = [
@@ -23,8 +23,14 @@ const people: Document[] = [
     a: { b: [1, 2, 3], c: 1 },
     docs: [{ b: [1, 2, 3], x: 1 }, { b: [4, 5, 6] }, "scalar"],
     notArray: "text",
+    arr: [{ x: 1, y: 2 }, { x: 2, y: 5 }, { x: 2, y: 9 }],
+    last: "l",
+    nums: [1, 5, 9],
+    mixed: [1, "a", [2, 3], { x: 2 }],
+    orders: [{ card: "1234567812345678", total: 3 }, { card: "8765432187654321", total: 9 }],
   },
-  { _id: 2, name: "Kim", email: "kim@example.com", tags: "not-array", docs: [], contact: { city: "Busan" } },
+  { _id: 2, name: "Kim", email: "kim@example.com", tags: "not-array", docs: [], contact: { city: "Busan" }, arr: [{ x: 9 }], nums: "not-array" },
+  { _id: 3, name: "Lee" },
 ];
 
 beforeAll(async () => {
@@ -77,16 +83,38 @@ describe("find projection on a masked collection", () => {
     [{ notArray: { $slice: 1 } }],
     [{ missing: { $slice: 1 } }],
     [{ greeting: { $concat: ["$name", "!"] } }],
+    [{ arr: { $elemMatch: { x: 2 } } }],
+    [{ arr: { $elemMatch: { x: 2, y: { $gt: 6 } } }, name: 1, last: 1 }],
+    [{ arr: { $elemMatch: { x: 2 } }, _id: 0 }],
+    [{ arr: { $elemMatch: { x: 2 } }, name: 0 }],
+    [{ nums: { $elemMatch: { $gt: 3 } } }],
+    [{ mixed: { $elemMatch: { $gt: 1 } } }],
+    [{ mixed: { $elemMatch: { x: 2 } } }],
+    [{ arr: { $elemMatch: { x: 2 } }, nums: { $elemMatch: { $gt: 3 } } }],
+    [{ arr: { $elemMatch: { x: 2 } }, tags: { $slice: 1 } }],
+    [{ arr: { $elemMatch: {} } }],
+    [{ arr: { $elemMatch: { $or: [{ y: { $lt: 3 } }, { y: { $gt: 8 } }] } } }],
+    [{ phones: { $elemMatch: { $regex: "^010" } } }],
+    [{ orders: { $elemMatch: { total: { $gt: 5 } } }, name: 1 }],
   ])("matches MongoDB's find for %j, field order included", async (projection) => {
     const { masked, reference } = await findBoth(projection);
     expect(masked.isError).toBe(false);
     expect(JSON.stringify(masked.data.documents)).toBe(JSON.stringify(reference.data.documents));
   });
 
-  test.each([[{ tags: { $slice: "x" } }], [{ tags: { $slice: [1, 0] } }], [{ tags: 1, other: 0 }]])("fails like MongoDB's find for %j", async (projection) => {
+  test.each([[{ tags: { $slice: "x" } }], [{ tags: { $slice: [1, 0] } }], [{ tags: 1, other: 0 }], [{ "a.b": { $elemMatch: { x: 1 } } }]])("fails like MongoDB's find for %j", async (projection) => {
     const { masked, reference } = await findBoth(projection);
     expect(masked.isError).toBe(true);
     expect(masked.data).toEqual(reference.data);
+  });
+});
+
+describe("$elemMatch on masked fields", () => {
+  test("compares masked values and says so", async () => {
+    const { data } = await tools.call("find", { ...where, collection: "people", filter: { _id: 1 }, projection: { phones: { $elemMatch: { $regex: "^010" } } } });
+    expect(data.documents[0].phones).toHaveLength(1);
+    expect(data.documents[0].phones[0]).toContain("*");
+    expect(data.notice).toMatch(/"phones"/);
   });
 });
 

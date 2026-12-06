@@ -37,6 +37,35 @@ describe("find projections on masked targets", () => {
     expect(() => projectionStages({ tags: { $slice: [1, 0] } }, target())).toThrow("The query failed with Location28724 (code 28724).");
   });
 
+  test("$elemMatch on its own includes only its field, placed after the others", () => {
+    const stages = projectionStages({ arr: { $elemMatch: { x: 2 } }, name: 1 }, target());
+    expect(stageNames(stages)).toEqual(["$lookup", "$project", "$set", "$unset"]);
+    expect(stages[1]).toEqual({ $project: { name: 1, __mmcp_elemMatch0: 1 } });
+  });
+
+  test("$elemMatch next to an exclusion keeps its place", () => {
+    expect(stageNames(projectionStages({ arr: { $elemMatch: { x: 2 } }, name: 0 }, target()))).toEqual(["$lookup", "$set", "$unset", "$project"]);
+  });
+
+  test("the $elemMatch condition only sees masked values", () => {
+    const [lookup] = projectionStages({ arr: { $elemMatch: { x: 2 } } }, target());
+    expect(Object.keys((lookup as any).$lookup.pipeline[0])).toEqual(["$set"]);
+  });
+
+  test("$elemMatch fails like MongoDB's find on a nested field or a non-document condition", () => {
+    expect(() => projectionStages({ "a.b": { $elemMatch: { x: 1 } } }, target())).toThrow("The query failed with Location31275 (code 31275).");
+    expect(() => projectionStages({ arr: { $elemMatch: 5 } }, target())).toThrow("The query failed with BadValue (code 2).");
+  });
+
+  test("$elemMatch conditions follow the read policy", () => {
+    expect(() => projectionStages({ arr: { $elemMatch: { $where: "1" } } }, target())).toThrow(/JavaScript/);
+  });
+
+  test("$elemMatch is refused when _id is masked", () => {
+    const masked = { ...target(), paths: ["_id"], rules: ruleTree(["_id"]) };
+    expect(() => projectionStages({ arr: { $elemMatch: { x: 1 } } }, masked)).toThrow(/_id is masked/);
+  });
+
   test("the positional projection is refused", () => {
     expect(() => projectionStages({ "tags.$": 1 }, target())).toThrow(/positional/);
   });
