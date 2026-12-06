@@ -169,8 +169,18 @@ export async function count(client: MongoClient, limits: Limits, target: Target,
   const options = { maxTimeMS: effectiveMaxTime(command.maxTimeMS, limits), ...optional("collation", command.collation), ...optional("hint", command.hint) };
 
   if (!target.masked) {
-    const total = await collection.countDocuments(command.filter ?? {}, { ...options, ...optional("skip", command.skip), ...optional("limit", command.limit) });
-    return { count: total };
+    // MongoDB's own count command, so a filter such as $near works as it does for any client.
+    const result = await client.db(target.database).command(
+      {
+        count: target.collection,
+        ...(hasConditions(command.filter) ? { query: command.filter } : {}),
+        ...optional("skip", command.skip),
+        ...optional("limit", command.limit),
+        ...options,
+      },
+      { readPreference: collection.readPreference },
+    );
+    return { count: result.n };
   }
   const pipeline: Document[] = [
     maskingStage(target.rules)!,
@@ -197,9 +207,9 @@ export async function distinct(client: MongoClient, limits: Limits, target: Targ
     const pipeline: Document[] = [
       maskingStage(target.rules)!,
       ...(hasConditions(command.filter) ? [{ $match: command.filter }] : []),
-      { $project: { _id: 0, value: `$${command.field}` } },
-      { $unwind: { path: "$value", preserveNullAndEmptyArrays: true } },
-      { $group: { _id: null, values: { $addToSet: "$value" } } },
+      { $project: { _id: 0, values: distinctValuesExpr(command.field) } },
+      { $unwind: "$values" },
+      { $group: { _id: null, values: { $addToSet: "$values" } } },
     ];
     const [row] = await collection.aggregate(pipeline, options).toArray();
     values = remaskValues((row?.values as unknown[] | undefined) ?? [], command.field, target);
@@ -244,11 +254,72 @@ function assertDistinctField(field: string): void {
   }
 }
 
-/** Distinct values of a masked target, masked again the way the field's documents would be. */
+const isType = (value: unknown, type: string) => ({ $eq: [{ $type: value }, type] });
+
+/**
+ * The values MongoDB's distinct takes from one document along `path`, as an
+ * array: an array met along the path is followed through its subdocuments,
+ * unless the next step is a number, which picks that position; an array at
+ * the end of the path gives each of its elements.
+ */
+function distinctValuesExpr(path: string): unknown {
+  const steps = path.split(".");
+  let next = 0;
+  const fresh = () => `dv${next++}`;
+  const allDigits = (step: string | undefined) => step !== undefined && /^\d+$/.test(step);
+
+  // `container` is a document, or an array when the step is a position in it.
+  const along = (container: unknown, at: number, inArray: boolean): unknown => {
+    const step = steps[at]!;
+    // Array elements are named in plain decimal, so "01" names none of them.
+    const position = /^(0|[1-9]\d{0,8})$/.test(step) ? Number(step) : undefined;
+    const value = inArray
+      ? position === undefined
+        ? "$$REMOVE"
+        : { $arrayElemAt: [container, position] }
+      : { $getField: { field: { $literal: step }, input: container } };
+    const v = fresh();
+    const ref = `$$${v}`;
+    const body =
+      at === steps.length - 1
+        ? { $switch: { branches: [{ case: isType(ref, "missing"), then: [] }, { case: isType(ref, "array"), then: ref }], default: [ref] } }
+        : {
+            $switch: {
+              branches: [
+                { case: isType(ref, "object"), then: along(ref, at + 1, false) },
+                { case: isType(ref, "array"), then: allDigits(steps[at + 1]) ? along(ref, at + 1, true) : eachDocument(ref, at + 1) },
+              ],
+              default: [],
+            },
+          };
+    return { $let: { vars: { [v]: value }, in: body } };
+  };
+  const eachDocument = (array: string, at: number): unknown => {
+    const element = fresh();
+    const ref = `$$${element}`;
+    return {
+      $reduce: {
+        input: array,
+        initialValue: [],
+        in: { $concatArrays: ["$$value", { $let: { vars: { [element]: "$$this" }, in: { $cond: [isType(ref, "object"), along(ref, at, false), []] } } }] },
+      },
+    };
+  };
+  return along("$$ROOT", 0, false);
+}
+
+/**
+ * Distinct values of a masked target, masked again where the field's
+ * documents hold them. A numeric step after the first can be a field name or
+ * an array position, so a value is masked as both would place it.
+ */
 function remaskValues(values: unknown[], field: string, target: Target): unknown[] {
-  return values.map((value) => {
-    const doc = field.split(".").reduceRight<unknown>((inner, segment) => ({ [segment]: inner }), value) as Document;
-    const masked = remaskDocument(doc, target.rules);
-    return field.split(".").reduce<unknown>((node, segment) => (node as Document)?.[segment], masked);
-  });
+  const steps = field.split(".");
+  const placements = [steps, steps.filter((step, index) => index === 0 || !/^\d+$/.test(step))];
+  return values.map((value) => placements.reduce((current, path) => remaskAt(current, path, target.rules), value));
+}
+
+function remaskAt(value: unknown, path: string[], rules: RuleTree): unknown {
+  const doc = path.reduceRight<unknown>((inner, step) => ({ [step]: inner }), value) as Document;
+  return path.reduce<unknown>((node, step) => (node as Document)?.[step], remaskDocument(doc, rules));
 }

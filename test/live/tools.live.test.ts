@@ -34,7 +34,7 @@ beforeAll(async () => {
   await db.collection("people").createIndex({ status: 1, createdAt: -1 });
   await db.collection("orders").insertMany([{ _id: 1 as never, items: [{ sku: "a" }, { sku: "b" }], total: 3 }]);
   tools = await connectTools([
-    { name: "local", uri: mongo.uri, databases: { app: { collections: { people: paths }, views: {} } } },
+    { name: "local", uri: mongo.uri, databases: { app: { collections: { people: paths, nested_values: ["contacts.phone"] }, views: {} } } },
   ]);
 });
 
@@ -137,6 +137,47 @@ describe("count and distinct", () => {
     expect(emails.data.notice).toMatch(/"email"/);
     const tags = await tools.call("distinct", { ...where, collection: "people", field: "tags" });
     expect(new Set(tags.data.values)).toEqual(new Set(["a", "t0", "t1", "t2", "t3"]));
+  });
+
+  test("distinct follows a path through arrays and positions as MongoDB's distinct does", async () => {
+    const docs: Document[] = [
+      {
+        _id: 1,
+        rows: [{ values: [1, 2] }, { values: [2, 3] }],
+        arr: [{ x: 1 }, { x: 2 }],
+        nested: [[{ x: 9 }], { x: 8 }],
+        leaf: [[1, 2], 3],
+        scalar: "s",
+        contacts: [{ phone: "010-1111-2222" }, { phone: "010-3333-4444" }],
+      },
+      { _id: 2, rows: { values: [4] }, arr: [{ x: 5 }], leaf: null, scalar: ["a", "b"], contacts: { phone: "010-5555-6666" } },
+      { _id: 3, rows: [{ values: 7 }, "x", null], arr: { 0: { x: 6 } }, leaf: [], contacts: [] },
+      { _id: 4 },
+    ];
+    // MongoDB's own distinct on a copy that holds the masked values gives what the tool must return.
+    await driver.db("app").collection("nested_values").insertMany(docs);
+    const plain = driver.db("app").collection("nested_values_plain");
+    await plain.insertMany(docs.map((doc) => remaskDocument(doc, ruleTree(["contacts.phone"]))));
+    const sorted = (values: unknown[]) => values.map((value) => JSON.stringify(value)).sort();
+
+    for (const field of ["rows.values", "arr.0.x", "arr.x", "nested.x", "leaf", "leaf.0", "scalar", "contacts.phone", "contacts.0.phone", "missing.path", "arr.01.x"]) {
+      const expected = (await plain.distinct(field, {})).map((value) => toRelaxedJson(value));
+      const { isError, data } = await tools.call("distinct", { ...where, collection: "nested_values", field });
+      expect(isError, field).toBe(false);
+      expect(sorted(data.values), field).toEqual(sorted(expected));
+    }
+  });
+
+  test("count runs MongoDB's count command on a collection without rules, $near included", async () => {
+    const places = driver.db("app").collection("places");
+    await places.insertMany([{ loc: [0, 0] }, { loc: [0, 0.5] }, { loc: [5, 5] }]);
+    await places.createIndex({ loc: "2d" });
+    const filter = { loc: { $near: [0, 0], $maxDistance: 1 } };
+    const native = await driver.db("app").command({ count: "places", query: filter });
+    expect(native.n).toBe(2);
+    const { isError, data } = await tools.call("count", { ...where, collection: "places", filter });
+    expect(isError).toBe(false);
+    expect(data).toEqual({ count: 2 });
   });
 });
 
