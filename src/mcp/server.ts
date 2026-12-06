@@ -1,0 +1,179 @@
+import { McpServer, type CallToolResult } from "@modelcontextprotocol/server";
+import { BSON, type CollationOptions, type Document } from "mongodb";
+import { z } from "zod";
+import type { Limits } from "../config/config.js";
+import type { ConnectionRegistry } from "../connection/registry.js";
+import { failure, success } from "../output/format.js";
+import { PolicyError } from "../policy/rules.js";
+import { resolveTarget, type Target } from "../policy/target.js";
+import { aggregate, count, distinct, find } from "../query/read.js";
+
+export interface ServerDependencies {
+  registry: ConnectionRegistry;
+  limits: Limits;
+}
+
+const READ_ONLY = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false } as const;
+
+const json = z.record(z.string(), z.unknown());
+const where = {
+  connection: z.string().describe("Connection name from list_connections."),
+  database: z.string().describe("Database name."),
+  collection: z.string().describe("Collection or registered view name."),
+};
+const maxTimeMS = z.number().int().positive().optional().describe("Time limit in milliseconds, capped by the server.");
+const collation = z.object({ locale: z.string() }).catchall(z.unknown()).optional().describe("Collation document, as in MongoDB.");
+const hint = z.union([z.string(), json]).optional().describe("Index name or key pattern to use.");
+
+/** Agents send JSON; `{ "$oid": … }`, `{ "$date": … }` and the like become BSON values. */
+function bson<T>(value: T | undefined, what: string): T | undefined {
+  if (value === undefined) return undefined;
+  try {
+    return BSON.EJSON.deserialize(value as Document, { relaxed: true }) as T;
+  } catch {
+    throw new PolicyError(`The ${what} is not valid Extended JSON.`);
+  }
+}
+
+/** Exposes the read tools over MCP. */
+export function createServer({ registry, limits }: ServerDependencies): McpServer {
+  const server = new McpServer({ name: "mongo-masking-mcp", version: "0.1.0" });
+  const masked = "Fields with masking rules come back masked, and conditions or sorts on them compare the masked values.";
+  const paging = `Returns up to ${limits.defaultLimit} results by default and at most ${limits.maxLimit} per call.`;
+
+  const handle =
+    <A extends { connection: string; database: string; collection: string }>(run: (target: Target, args: A) => Promise<object>) =>
+    async (args: A): Promise<CallToolResult> => {
+      try {
+        const target = await resolveTarget(registry, args.connection, args.database, args.collection);
+        return success(await run(target, args));
+      } catch (error) {
+        return failure(error, limits);
+      }
+    };
+
+  server.registerTool(
+    "find",
+    {
+      title: "Find documents",
+      description: `Finds documents in a collection or registered view, like MongoDB's find. ${masked} ${paging} Use skip and limit to page.`,
+      annotations: READ_ONLY,
+      inputSchema: z.strictObject({
+        ...where,
+        filter: json.optional().describe("Query filter, as in MongoDB."),
+        projection: json.optional().describe("Projection, as in MongoDB."),
+        sort: json.optional().describe("Sort specification, as in MongoDB."),
+        skip: z.number().int().min(0).optional(),
+        limit: z.number().int().min(0).optional(),
+        collation,
+        hint,
+        maxTimeMS,
+        allowDiskUse: z.boolean().optional(),
+        let: json.optional().describe("Variables for $expr in the filter."),
+      }),
+    },
+    handle(async (target, args) =>
+      find(await registry.client(target.connection), limits, target, {
+        ...withDefined({
+          filter: bson(args.filter, "filter"),
+          projection: bson(args.projection, "projection"),
+          sort: bson(args.sort, "sort"),
+          skip: args.skip,
+          limit: args.limit,
+          collation: args.collation as CollationOptions | undefined,
+          hint: args.hint,
+          maxTimeMS: args.maxTimeMS,
+          allowDiskUse: args.allowDiskUse,
+          let: bson(args.let, "let"),
+        }),
+      }),
+    ),
+  );
+
+  server.registerTool(
+    "count",
+    {
+      title: "Count documents",
+      description: `Counts the documents that match a filter in a collection or registered view. ${masked}`,
+      annotations: READ_ONLY,
+      inputSchema: z.strictObject({
+        ...where,
+        filter: json.optional().describe("Query filter, as in MongoDB."),
+        skip: z.number().int().min(0).optional(),
+        limit: z.number().int().min(0).optional(),
+        collation,
+        hint,
+        maxTimeMS,
+      }),
+    },
+    handle(async (target, args) =>
+      count(await registry.client(target.connection), limits, target, {
+        ...withDefined({ filter: bson(args.filter, "filter"), skip: args.skip, limit: args.limit, collation: args.collation as CollationOptions | undefined, hint: args.hint, maxTimeMS: args.maxTimeMS }),
+      }),
+    ),
+  );
+
+  server.registerTool(
+    "distinct",
+    {
+      title: "Distinct values",
+      description: `Lists the distinct values of a field in a collection or registered view. ${masked} ${paging}`,
+      annotations: READ_ONLY,
+      inputSchema: z.strictObject({
+        ...where,
+        field: z.string().describe("Field path, e.g. address.city."),
+        filter: json.optional().describe("Query filter, as in MongoDB."),
+        limit: z.number().int().min(0).optional(),
+        collation,
+        maxTimeMS,
+      }),
+    },
+    handle(async (target, args) =>
+      distinct(await registry.client(target.connection), limits, target, {
+        field: args.field,
+        ...withDefined({ filter: bson(args.filter, "filter"), limit: args.limit, collation: args.collation as CollationOptions | undefined, maxTimeMS: args.maxTimeMS }),
+      }),
+    ),
+  );
+
+  server.registerTool(
+    "aggregate",
+    {
+      title: "Run an aggregation pipeline",
+      description:
+        "Runs an aggregation pipeline on a collection or registered view. Only stages that read are allowed. " +
+        "Fields with masking rules are already masked when your pipeline sees them, including documents read with $lookup or $unionWith. " +
+        paging,
+      annotations: READ_ONLY,
+      inputSchema: z.strictObject({
+        ...where,
+        pipeline: z.array(json).describe("Aggregation stages, as in MongoDB."),
+        limit: z.number().int().min(0).optional().describe("How many result documents to return."),
+        collation,
+        hint,
+        maxTimeMS,
+        allowDiskUse: z.boolean().optional(),
+        let: json.optional().describe("Variables available in the pipeline."),
+      }),
+    },
+    handle(async (target, args) =>
+      aggregate(
+        await registry.client(target.connection),
+        limits,
+        target,
+        {
+          pipeline: args.pipeline.map((stage) => bson(stage, "pipeline")!),
+          ...withDefined({ limit: args.limit, collation: args.collation as CollationOptions | undefined, hint: args.hint, maxTimeMS: args.maxTimeMS, allowDiskUse: args.allowDiskUse, let: bson(args.let, "let") }),
+        },
+        (name) => resolveTarget(registry, target.connection, target.database, name),
+      ),
+    ),
+  );
+
+  return server;
+}
+
+/** Drops undefined entries so optional settings are simply absent. */
+function withDefined<T extends Record<string, unknown>>(values: T): { [K in keyof T]?: Exclude<T[K], undefined> } {
+  return Object.fromEntries(Object.entries(values).filter(([, value]) => value !== undefined)) as { [K in keyof T]?: Exclude<T[K], undefined> };
+}

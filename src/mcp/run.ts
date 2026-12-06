@@ -1,7 +1,7 @@
-import { McpServer } from "@modelcontextprotocol/server";
 import { StdioServerTransport } from "@modelcontextprotocol/server/stdio";
 import { ConfigError, loadConfig } from "../config/config.js";
 import { ConnectionRegistry } from "../connection/registry.js";
+import { createServer } from "./server.js";
 
 /** The config file path comes from `--config <path>`; everything else lives in that file. */
 export function configPathFromArgs(args: string[]): string {
@@ -19,7 +19,7 @@ export async function run(): Promise<void> {
     if (problem) process.stderr.write(`mongo-masking-mcp: ssh proxies are unavailable: ${problem}\n`);
   }
 
-  const server = new McpServer({ name: "mongo-masking-mcp", version: "0.1.0" });
+  const server = createServer({ registry, limits: config.limits });
 
   const shutdown = async () => {
     await registry.closeAll();
