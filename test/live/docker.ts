@@ -73,7 +73,8 @@ export async function startContainer(options: ContainerOptions): Promise<Contain
       const { stdout, stderr } = await exec("docker", ["logs", id], { maxBuffer: 16 * 1024 * 1024 });
       return `${stdout}${stderr}`;
     },
-    stop: () => docker(["rm", "-f", id]).then(() => undefined, () => undefined),
+    // -v also removes the anonymous volumes the image declares (mongo: /data/db and /data/configdb).
+    stop: () => docker(["rm", "-f", "-v", id]).then(() => undefined, () => undefined),
   };
 }
 
