@@ -219,14 +219,11 @@ export function createServer({ registry, limits }: ServerDependencies): McpServe
     "list_connections",
     {
       title: "List connections",
-      description: "Lists the configured connections by name, with the databases each one may read.",
+      description: "Lists the configured connections by name. list_databases shows what each one may read.",
       annotations: READ_ONLY,
       inputSchema: z.strictObject({}),
     },
-    async () =>
-      respond(async () => ({
-        connections: registry.names().map((name) => ({ name, databases: Object.keys(registry.get(name).databases) })),
-      })),
+    async () => respond(async () => ({ connections: registry.names().map((name) => ({ name })) })),
   );
 
   server.registerTool(

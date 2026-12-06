@@ -38,9 +38,9 @@ afterAll(async () => {
 });
 
 describe("listing tools", () => {
-  test("list_connections shows names and databases, not addresses", async () => {
+  test("list_connections shows names only, not addresses", async () => {
     const { data } = await tools.call("list_connections", {});
-    expect(data).toEqual({ connections: [{ name: "local", databases: ["app", "reports"] }] });
+    expect(data).toEqual({ connections: [{ name: "local" }] });
     expect(JSON.stringify(data)).not.toMatch(/127\.0\.0\.1|mongodb:/);
   });
 
