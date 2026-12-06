@@ -11,7 +11,9 @@ afterEach(async () => {
 
 /**
  * A stand-in ssh: answers -V, records -O exit requests, and for -W either
- * echoes its input (a working forward) or fails like OpenSSH does.
+ * echoes its input (a working forward) or fails like OpenSSH does. Options
+ * match as whole words only: the control directory has a random name, and
+ * one such as /tmp/mmcp-ssh-V3x9Qa holds "-V".
  */
 async function fakeSsh(forwardBehaviour: string): Promise<{ sshPath: string; calls: string }> {
   const dir = await mkdtemp(join(tmpdir(), "mmcp-fake-ssh-"));
@@ -22,10 +24,10 @@ async function fakeSsh(forwardBehaviour: string): Promise<{ sshPath: string; cal
     sshPath,
     [
       "#!/bin/sh",
-      'case "$*" in',
-      '  *-V*) echo "OpenSSH_9.6p1, OpenSSL 3.0.13" >&2; exit 0;;',
-      `  *"-O exit"*) echo "exit $*" >> "${calls}"; exit 0;;`,
-      `  *-W*) echo "forward $*" >> "${calls}"; ${forwardBehaviour};;`,
+      'case " $* " in',
+      '  *" -V "*) echo "OpenSSH_9.6p1, OpenSSL 3.0.13" >&2; exit 0;;',
+      `  *" -O exit "*) echo "exit $*" >> "${calls}"; exit 0;;`,
+      `  *" -W "*) echo "forward $*" >> "${calls}"; ${forwardBehaviour};;`,
       "esac",
       "",
     ].join("\n"),
