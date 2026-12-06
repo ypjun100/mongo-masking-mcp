@@ -1,0 +1,33 @@
+/** One step of a masking path. A leaf masks its whole value, so its children no longer matter. */
+export interface RuleNode {
+  leaf: boolean;
+  children: Map<string, RuleNode>;
+}
+
+/** Masking paths grouped by top-level field. */
+export type RuleTree = Map<string, RuleNode>;
+
+/**
+ * How many levels of arrays inside arrays the masking follows along a path.
+ * An element nested deeper is masked as a whole, so structure the masking
+ * does not follow can never carry an original value out.
+ */
+export const MAX_NESTED_ARRAYS = 3;
+
+/** Builds the path tree for a collection's masking rules, e.g. ["email", "contact.phone"]. */
+export function ruleTree(paths: readonly string[]): RuleTree {
+  const root: RuleNode = { leaf: false, children: new Map() };
+  for (const path of paths) {
+    let node = root;
+    for (const segment of path.split(".")) {
+      let child = node.children.get(segment);
+      if (!child) {
+        child = { leaf: false, children: new Map() };
+        node.children.set(segment, child);
+      }
+      node = child;
+    }
+    node.leaf = true;
+  }
+  return root.children;
+}
