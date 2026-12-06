@@ -20,14 +20,20 @@ export async function run(): Promise<void> {
   }
 
   const server = createServer({ registry, limits: config.limits });
+  const transport = new StdioServerTransport();
 
-  const shutdown = async () => {
-    await registry.closeAll();
-    process.exit(0);
+  // Open connections and SSH sessions would keep the process alive, so every
+  // way the session can end closes them once and exits.
+  let closing: Promise<void> | undefined;
+  const shutdown = () => {
+    closing ??= registry.closeAll().finally(() => process.exit(0));
+    return closing;
   };
   process.on("SIGINT", shutdown);
   process.on("SIGTERM", shutdown);
+  // The transport closes when the client closes stdin, which ends the session.
+  transport.onclose = () => void shutdown();
 
-  await server.connect(new StdioServerTransport());
+  await server.connect(transport);
   process.stderr.write(`mongo-masking-mcp ready on stdio (connections: ${registry.names().join(", ")})\n`);
 }
