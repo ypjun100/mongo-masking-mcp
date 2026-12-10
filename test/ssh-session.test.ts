@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -107,6 +108,21 @@ describe("diagnostic redaction", () => {
       ["ssh: connect to host db.internal port 22: Connection refused", "ssh: connect to host db.internal port 22: Connection refused"],
     ];
     for (const [text, expected] of lines) expect(redactPaths(text!)).toBe(expected);
+  });
+});
+
+describe("stand-in ssh", () => {
+  test("does not read the -V in /tmp/mmcp-ssh-V3x9Qa as a version request", async () => {
+    // OpenSsh.create names its control directory at random, and one name in 62 starts with "V".
+    const { sshPath, calls } = await fakeSsh("exec cat");
+    const controlDir = "/tmp/mmcp-ssh-V3x9Qa";
+    const forwardArgs = ["-F", `${controlDir}/ssh_config`, "-W", "mongo-1:27017", "bastion"];
+    const exitArgs = ["-F", `${controlDir}/ssh_config`, "-S", `${controlDir}/0123abcd`, "-O", "exit", "mmcp"];
+
+    const forward = spawnSync(sshPath, forwardArgs, { input: "hello", encoding: "utf8" });
+    spawnSync(sshPath, exitArgs);
+    expect(forward.stdout).toBe("hello");
+    expect(await readFile(calls, "utf8")).toBe(`forward ${forwardArgs.join(" ")}\nexit ${exitArgs.join(" ")}\n`);
   });
 });
 
