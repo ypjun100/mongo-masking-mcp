@@ -1,0 +1,327 @@
+import { execFile, spawn, type ChildProcess } from "node:child_process";
+import { Duplex } from "node:stream";
+import { existsSync } from "node:fs";
+import { mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
+import { delimiter, dirname, isAbsolute, join } from "node:path";
+import { promisify } from "node:util";
+import type { SshSettings } from "../config/config.js";
+
+const exec = promisify(execFile);
+
+/** ProxyJump and Include, which this server relies on, arrived in OpenSSH 7.3. */
+const MINIMUM = { major: 7, minor: 3 };
+
+/** How long a shared session stays up after its last forward closes. */
+const CONTROL_PERSIST_SECONDS = 60;
+
+export class OpenSshError extends Error {
+  override name = "OpenSshError";
+}
+
+export type SshFailureKind = "host-key" | "auth" | "forward" | "config" | "unreachable" | "unknown";
+
+export interface SshFailure {
+  kind: SshFailureKind;
+  /** Fixed wording safe to show the agent: no hosts, paths or key names. */
+  message: string;
+}
+
+const FAILURES: Array<{ kind: SshFailureKind; pattern: RegExp; message: string }> = [
+  {
+    kind: "host-key",
+    pattern: /Host key verification failed|REMOTE HOST IDENTIFICATION HAS CHANGED|REVOKED HOST KEY|host key is known for .* strict checking/i,
+    message: "SSH host key verification failed.",
+  },
+  {
+    kind: "auth",
+    pattern: /Permission denied \(|Too many authentication failures|No more authentication methods/i,
+    message: "SSH authentication failed.",
+  },
+  {
+    kind: "forward",
+    pattern: /open failed|stdio forwarding failed|administratively prohibited/i,
+    message: "The SSH jump host could not reach the MongoDB server.",
+  },
+  {
+    kind: "config",
+    pattern: /Bad configuration option|Unsupported option|bad configuration options|line \d+: /i,
+    message: "The ssh configuration contains a setting this server cannot use.",
+  },
+  {
+    kind: "unreachable",
+    pattern: /Could not resolve hostname|connect to host|Connection refused|timed out|No route to host|Network is unreachable|Connection closed by|Connection reset|kex_exchange_identification/i,
+    message: "Could not reach the SSH jump host.",
+  },
+];
+
+/** Maps ssh's stderr to a fixed failure category. */
+export function classifySshFailure(stderr: string): SshFailure {
+  const match = FAILURES.find((failure) => failure.pattern.test(stderr));
+  return match ? { kind: match.kind, message: match.message } : { kind: "unknown", message: "The SSH connection failed." };
+}
+
+/**
+ * Hides file system paths (key files, agent and control sockets) in diagnostic
+ * text. Paths may contain spaces: a quoted path ends at its closing quote, and
+ * an unquoted one where ssh's messages go on after a path (")", ":" before a
+ * space, a digit or the line end, " line <n>") or at the end of the line.
+ */
+export function redactPaths(text: string): string {
+  return text
+    .replace(/(["'`])~?\/[^"'`\n]*\1/g, "$1<path>$1")
+    .replace(/(^|[\s(=])~?\/.*?(?=\)|:(?:\s|\d|$)|\s+line\s+\d|$)/gm, "$1<path>");
+}
+
+export interface SshExit {
+  code: number | null;
+  signal: NodeJS.Signals | null;
+  failure?: SshFailure;
+}
+
+/** One forwarded connection: bytes written to `stream` reach the destination through the jump host. */
+export interface SshForward {
+  stream: Duplex;
+  done: Promise<SshExit>;
+  close(): void;
+}
+
+export interface OpenSshOptions {
+  /** Receives diagnostic lines (already redacted); defaults to stderr. */
+  log?: (line: string) => void;
+}
+
+/** Returns why the `ssh -V` output names an unusable client, or null when it is OpenSSH 7.3 or newer. */
+export function openSshVersionProblem(versionOutput: string): string | null {
+  const match = /OpenSSH_(?:for_Windows_)?(\d+)\.(\d+)/.exec(versionOutput);
+  if (match) {
+    const [major, minor] = [Number(match[1]), Number(match[2])];
+    if (major > MINIMUM.major || (major === MINIMUM.major && minor >= MINIMUM.minor)) return null;
+  }
+  const reported = versionOutput.trim().split(/[,\s]/)[0] || "an unknown client";
+  return `SSH proxies need OpenSSH 7.3 or newer, but ssh reports ${reported}.`;
+}
+
+export interface GeneratedConfigOptions {
+  /** Private directory for the server's own SSH state. */
+  controlDir: string;
+  /** Absolute path of the user's ssh config. */
+  userConfig: string;
+  systemConfig?: string;
+  /** Server-side known hosts file; when absent the user's setting applies. */
+  knownHostsFile?: string;
+}
+
+/**
+ * Builds the ssh config the server passes with -F.
+ *
+ * OpenSSH keeps the first value it reads for an option and passes -F on to
+ * every ProxyJump hop, so the options above the Include lines hold for every
+ * hop and nothing in the user's config can relax them. -F also stops ssh from
+ * reading the user and system config on its own, hence the explicit Includes.
+ */
+export function generateSshConfig(options: GeneratedConfigOptions): string {
+  const lines = [
+    "# Generated by mongo-masking-mcp. Options listed before the Include lines take precedence.",
+    "StrictHostKeyChecking yes",
+    "UpdateHostKeys no",
+    "CheckHostIP no",
+    "BatchMode yes",
+    "ForwardAgent no",
+    "ForwardX11 no",
+    "PermitLocalCommand no",
+    "IgnoreUnknown RemoteCommand",
+    "RemoteCommand none",
+    // One shared session per destination; idle sessions end on their own.
+    "ControlMaster auto",
+    `ControlPath ${quote(join(options.controlDir, "%C"))}`,
+    `ControlPersist ${CONTROL_PERSIST_SECONDS}`,
+    // Notice a dead jump host so the next connection opens a fresh session.
+    "ServerAliveInterval 15",
+    "ServerAliveCountMax 3",
+  ];
+  if (options.knownHostsFile) lines.push(`UserKnownHostsFile ${quote(options.knownHostsFile)}`);
+  lines.push(`Include ${quote(options.userConfig)}`, `Include ${quote(options.systemConfig ?? "/etc/ssh/ssh_config")}`, "");
+  return lines.join("\n");
+}
+
+/** Failures that retrying cannot fix: they need a change to keys or ssh settings. */
+export const PERMANENT_FAILURES = new Set<SshFailureKind>(["host-key", "auth", "config"]);
+
+const SEVERITY: SshFailureKind[] = ["unknown", "unreachable", "forward", "config", "auth", "host-key"];
+
+/** Of two failures, the one that says more about the cause. */
+export function mostSevere(a: SshFailure | undefined, b: SshFailure): SshFailure {
+  return a && SEVERITY.indexOf(a.kind) >= SEVERITY.indexOf(b.kind) ? a : b;
+}
+
+/**
+ * After a failed attempt, connections to the same destination fail at once
+ * for this long instead of dialing again. The driver retries quickly, and a
+ * burst of failed logins can make sshd (PerSourcePenalties, MaxStartups) block
+ * this machine for a while.
+ */
+const RETRY_COOLDOWN_MS = 2_000;
+
+/** The system OpenSSH client, set up with the server's enforced options. */
+export class OpenSsh {
+  readonly #children = new Set<ChildProcess>();
+  readonly #failures = new Map<string, { failure: SshFailure; at: number }>();
+  readonly #listeners = new Set<(destination: string, failure: SshFailure) => void>();
+  readonly #log: (line: string) => void;
+  #closing = false;
+
+  private constructor(
+    readonly sshPath: string,
+    readonly controlDir: string,
+    readonly configPath: string,
+    options: OpenSshOptions,
+  ) {
+    this.#log = options.log ?? ((line) => process.stderr.write(`${line}\n`));
+  }
+
+  /** Checks the client version and writes the generated config into a private temporary directory. */
+  static async create(settings: SshSettings, options: OpenSshOptions = {}): Promise<OpenSsh> {
+    const sshPath = settings.sshPath ? expandHome(settings.sshPath) : "ssh";
+    await assertUsableClient(sshPath);
+
+    // A short base keeps control socket paths under the Unix socket length limit.
+    const controlDir = await mkdtemp(join(existsSync("/tmp") ? "/tmp" : tmpdir(), "mmcp-ssh-"));
+    const configPath = join(controlDir, "ssh_config");
+    await writeFile(
+      configPath,
+      generateSshConfig({
+        controlDir,
+        userConfig: expandHome(settings.configFile ?? "~/.ssh/config"),
+        ...(settings.knownHostsFile ? { knownHostsFile: expandHome(settings.knownHostsFile) } : {}),
+      }),
+      { mode: 0o600 },
+    );
+    return new OpenSsh(sshPath, controlDir, configPath, options);
+  }
+
+  /** Opens `host:port` through the ssh destination `alias` (a Host name from the user's ssh config). */
+  forward(alias: string, host: string, port: number): SshForward {
+    const recent = this.#failures.get(alias);
+    if (recent && Date.now() - recent.at < RETRY_COOLDOWN_MS) {
+      this.#notify(alias, recent.failure);
+      const stream = new Duplex({ read() {}, write(_chunk, _encoding, callback) { callback(); } });
+      stream.on("error", () => undefined);
+      stream.destroy();
+      return { stream, done: Promise.resolve({ code: null, signal: null, failure: recent.failure }), close: () => undefined };
+    }
+
+    const target = host.includes(":") ? `[${host}]:${port}` : `${host}:${port}`;
+    const child = spawn(this.sshPath, ["-F", this.configPath, "-W", target, alias], {
+      env: this.processEnv(),
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    this.#children.add(child);
+
+    let stderr = "";
+    child.stderr.on("data", (chunk: Buffer) => {
+      stderr = `${stderr}${chunk.toString()}`.slice(-8192);
+    });
+    // Data from the far side means this destination works again.
+    child.stdout.once("data", () => this.#failures.delete(alias));
+
+    const fail = (code: number | null, failure: SshFailure): SshExit => {
+      this.#failures.set(alias, { failure, at: Date.now() });
+      this.#log(`ssh proxy "${alias}" failed (${failure.kind}): ${redactPaths(stderr.trim())}`);
+      this.#notify(alias, failure);
+      return { code, signal: null, failure };
+    };
+
+    const done = new Promise<SshExit>((resolve) => {
+      child.once("error", () => {
+        this.#children.delete(child);
+        resolve(fail(null, { kind: "unknown", message: "The SSH connection failed." }));
+      });
+      child.once("close", (code, signal) => {
+        this.#children.delete(child);
+        if (code === 0 || signal !== null || this.#closing) return resolve({ code, signal });
+        resolve(fail(code, classifySshFailure(stderr)));
+      });
+    });
+
+    const stream = Duplex.from({ readable: child.stdout, writable: child.stdin });
+    // When ssh exits, the stream reports a premature close; `done` already carries why it ended.
+    stream.on("error", () => undefined);
+
+    return {
+      stream,
+      done,
+      close: () => {
+        child.kill("SIGTERM");
+      },
+    };
+  }
+
+  /** The most recent failure for a destination, cleared once a forward through it works. */
+  lastFailure(alias: string): SshFailure | undefined {
+    return this.#failures.get(alias)?.failure;
+  }
+
+  /** Calls `listener` for every failed forward until the returned function is called. */
+  onFailure(listener: (destination: string, failure: SshFailure) => void): () => void {
+    this.#listeners.add(listener);
+    return () => this.#listeners.delete(listener);
+  }
+
+  #notify(destination: string, failure: SshFailure): void {
+    for (const listener of this.#listeners) listener(destination, failure);
+  }
+
+  /**
+   * Environment for ssh processes. ProxyJump hops run `ssh` from PATH, so a
+   * configured client goes first on PATH to keep every hop on the same binary.
+   */
+  processEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+    if (!isAbsolute(this.sshPath)) return { ...env };
+    return { ...env, PATH: [dirname(this.sshPath), env.PATH].filter(Boolean).join(delimiter) };
+  }
+
+  /** Ends running forwards and shared sessions, then removes the generated files. */
+  async close(): Promise<void> {
+    this.#closing = true;
+    const exits = [...this.#children].map((child) => new Promise((resolve) => child.once("close", resolve)));
+    for (const child of this.#children) child.kill("SIGTERM");
+    await Promise.all(exits);
+    // Shared sessions run detached in the background, including those that
+    // ProxyJump hops opened, so ask every control socket's session to exit.
+    const sockets = (await readdir(this.controlDir).catch(() => [])).filter((name) => name !== "ssh_config");
+    await Promise.all(
+      sockets.map((name) =>
+        exec(this.sshPath, ["-F", this.configPath, "-S", join(this.controlDir, name), "-O", "exit", "mmcp"], {
+          env: this.processEnv(),
+          timeout: 5_000,
+        }).catch(() => undefined),
+      ),
+    );
+    await rm(this.controlDir, { recursive: true, force: true });
+  }
+}
+
+async function assertUsableClient(sshPath: string): Promise<void> {
+  let output: string;
+  try {
+    const { stdout, stderr } = await exec(sshPath, ["-V"]);
+    output = `${stderr}${stdout}`;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      throw new OpenSshError(`The ssh executable "${sshPath}" was not found. Install OpenSSH or set ssh.sshPath in the server config.`);
+    }
+    const failed = error as { stderr?: string; stdout?: string };
+    output = `${failed.stderr ?? ""}${failed.stdout ?? ""}`;
+  }
+  const problem = openSshVersionProblem(output);
+  if (problem) throw new OpenSshError(problem);
+}
+
+function expandHome(path: string): string {
+  return path.startsWith("~/") ? join(homedir(), path.slice(2)) : path;
+}
+
+function quote(path: string): string {
+  return `"${path.replaceAll('"', '\\"')}"`;
+}
